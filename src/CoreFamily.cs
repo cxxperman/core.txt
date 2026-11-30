@@ -47,7 +47,7 @@ namespace DevTxt.Core
         public const string Games = "games", Startup = "startup", Kin = "family";
         static readonly string[] Sections = { Games, Startup, Kin };
         // Страницы, которые можно открыть командой show
-        static readonly string[] Pages = { "apps", "scenarios", "general", "games", "keys", "replace" };
+        static readonly string[] Pages = { "apps", "scenarios", "general", "games", "keys", "replace", "windows" };
         static readonly Regex AppId = new Regex("^[a-z][a-z0-9-]{0,31}$");
         static readonly CultureInfo Ru = new CultureInfo("ru-RU");
         static readonly DateTime Epoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);

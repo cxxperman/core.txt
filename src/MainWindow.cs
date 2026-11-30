@@ -74,7 +74,7 @@ namespace DevTxt.Core
         // или только мигнёт на панели задач. -1 — любому процессу, до следующего действия человека.
         internal static void LetForeground() { try { AllowSetForegroundWindow(-1); } catch { } }
 
-        // startSection — раздел настроек, который открыть сразу («general», «games», «keys», «replace», «app:<id>»)
+        // startSection — раздел настроек, который открыть сразу («general», «games», «keys», «replace», «windows», «app:<id>»)
         public MainWindow(bool demo, int startPage, string startSection, bool afterInstall)
         {
             DemoMode = demo;
@@ -290,7 +290,7 @@ namespace DevTxt.Core
         // Разделы слева. Собираются заново, только когда меняется их список (появилось или пропало приложение).
         void BuildNav()
         {
-            var keys = new List<string> { "apps", "scenarios", "general", "games", "keys", "replace" };
+            var keys = new List<string> { "apps", "scenarios", "general", "games", "keys", "replace", "windows" };
             foreach (var c in Cards) if (HasSettings(c)) keys.Add("app:" + c.App.Id);
             string sig = string.Join(",", keys.ToArray());
             if (sig != navSig)
@@ -306,6 +306,7 @@ namespace DevTxt.Core
                 add("games", "Игры", Ui.Glyph("\uE7FC"));
                 add("keys", "Клавиши", Ui.Glyph("\uE765"));
                 add("replace", "Замены Windows", Ui.Glyph("\uE770"));
+                add("windows", "Оформление Windows", Ui.Glyph(""));
                 bool any = false;
                 foreach (var c in Cards)
                 {
@@ -324,6 +325,7 @@ namespace DevTxt.Core
             else if (key2 == "games") shell.Title("Игры", "Что делают приложения, пока впереди игра или другое окно на весь экран");
             else if (key2 == "keys") shell.Title("Клавиши", "Горячие клавиши всех приложений dev.txt и что с чем совпало");
             else if (key2 == "replace") shell.Title("Замены Windows", "Что из Windows заменяют приложения dev.txt. Выключите — и Windows вернётся как была");
+            else if (key2 == "windows") shell.Title("Оформление Windows", "Панель задач, «Пуск» и центр уведомлений в стиле dev.txt — через Windhawk");
             else if (key2.StartsWith("app:"))
             {
                 Card c = Find(key2.Substring(4));
@@ -1377,6 +1379,8 @@ namespace DevTxt.Core
             // Разделы — тем же путём, что щелчок слева (Go: ещё и вход страницы снизу)
             at(0, delegate { Go("general"); expect(popping(pillNow()), "picking another section pops its pill"); });
             grab(120, "tab-moving"); grab(800, "tab");
+            at(0, delegate { Go("windows"); });
+            grab(800, "windows");
             at(0, delegate { Go("apps"); });
             grab(700, "back");
             // Список разделов собран заново (поставили или удалили приложение), выбран тот же раздел — полоска не хлопает

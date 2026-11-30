@@ -34,6 +34,8 @@ try {
     $a = @('/nologo', '/target:winexe', '/platform:x64', '/optimize+', '/utf8output', '/codepage:65001', "/out:$tmp\Core.exe")
     $a += $refs | ForEach-Object { "/r:$_" }
     $a += "/resource:$tmp\catalog.json,Core.catalog.json"
+    # Темы Windhawk — внутри exe: повышенный запуск берёт их только из себя, а не из файла, который мог подменить кто угодно
+    foreach ($t in Get-ChildItem "$here\windhawk\themes\*.json") { Copy-Item $t.FullName $tmp; $a += "/resource:$tmp\$($t.Name),Core.windhawk.$($t.Name)" }
     if (Test-Path "$here\assets\core.ico") { Copy-Item "$here\assets\core.ico" $tmp; $a += "/win32icon:$tmp\core.ico" }
     $a += (Get-ChildItem "$tmp\*.cs" | ForEach-Object { $_.FullName })
 

@@ -4,9 +4,11 @@
 //   --shot файл.png     нарисовать окно в файл и выйти (обычно вместе с --demo)
 //   --motion папка      вместе с --demo: показать окно, проиграть все действия и сложить кадры движения в папку
 //   --page имя          открыть сразу страницу: scenarios, settings, welcome или раздел настроек — general, games, keys,
-//                       replace, app:<приложение>; --scroll N — прокрутить её (для снимков)
+//                       replace, windows, app:<приложение>; --scroll N — прокрутить её (для снимков)
 //   --menu              вместе с --demo --shot: нарисовать меню значка в трее вместо окна
 //   --tray              запуститься без окна, только значок в трее и хаб
+//   --windhawk apply|restore   (запускает сам core.txt с повышением) применить оформление dev.txt к модам Windhawk
+//                       или вернуть как было; без окна, итог — кодом выхода
 //   --selftest          проверить разбор каталога, ответа GitHub и замену файла; код выхода 0 — всё в порядке.
 //                       Настоящие настройки core.txt (%APPDATA%\dev.txt\core) не трогает: работает во временной папке
 //   --hub порт          запустить только хаб на этом порту, без окна (для проверок из kit.txt)
@@ -38,6 +40,8 @@ namespace DevTxt.Core
         static int Main(string[] args)
         {
             ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072;   // TLS 1.2: без него GitHub не отвечает
+            // Повышенный запуск для Windhawk: ровно два слова и ничего больше — иначе выходим, а не открываем окно с правами администратора
+            if (Array.IndexOf(args, "--windhawk") >= 0) return args.Length == 2 && args[0] == "--windhawk" ? Windhawk.Elevated(args[1]) : Windhawk.BadArgs;
             bool demo = Array.IndexOf(args, "--demo") >= 0;
             string shot = null;
             for (int i = 0; i + 1 < args.Length; i++) if (args[i] == "--shot") shot = args[i + 1];
@@ -69,7 +73,7 @@ namespace DevTxt.Core
                     if (p == "scenarios") page = 1;
                     else if (p == "settings") page = 2;
                     else if (p == "welcome") page = 3;
-                    else if (p == "general" || p == "games" || p == "keys" || p == "replace" || CoreFamily.ShowPage(Hub.Msg("page", p)) == p && p.StartsWith("app:")) { page = 2; section = p; }
+                    else if (p == "general" || p == "games" || p == "keys" || p == "replace" || p == "windows" || CoreFamily.ShowPage(Hub.Msg("page", p)) == p && p.StartsWith("app:")) { page = 2; section = p; }
                 }
                 if (args[i] == "--scroll") double.TryParse(args[i + 1], out scroll);
             }
@@ -289,6 +293,213 @@ namespace DevTxt.Core
                 Environment.SetEnvironmentVariable(DiscordInstall.TestBuild, null);
                 try { System.IO.Directory.Delete(tmp, true); } catch { }
             }
+        }
+
+        // Оформление Windows через Windhawk — только на подмене: свой корень реестра под HKCU\Software\dev.txt-test\<pid>,
+        // папка Windhawk с windhawk.ini и %ProgramData% — во временной папке. Настоящий Windhawk и HKLM не трогаются.
+        static void WindhawkChecks()
+        {
+            string pid = System.Diagnostics.Process.GetCurrentProcess().Id.ToString();
+            string tmp = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "core.txt-windhawk-" + pid);
+            string inst = System.IO.Path.Combine(tmp, "Windhawk"), data = System.IO.Path.Combine(tmp, "ProgramData");
+            string testRoot = @"Software\dev.txt-test\" + pid, regPath = testRoot + @"\Windhawk";
+            string ini = "[Storage]\r\nPortable=0\r\nCompilerPath=Compiler\r\nEnginePath=Engine\\1.7.3\r\nUIPath=UI\r\nAppDataPath=%ProgramData%\\Windhawk\r\nRegistryKey=HKLM\\SOFTWARE\\Windhawk\r\n";
+            string taskbar = Windhawk.Mods[0][0], start = Windhawk.Mods[1][0], notif = Windhawk.Mods[2][0];
+
+            // Вшитые темы разбираются и совпадают с файлами в windhawk\themes
+            string themes = System.IO.Path.Combine(System.IO.Path.GetDirectoryName(typeof(Windhawk).Assembly.Location), "windhawk", "themes");
+            foreach (string[] m in Windhawk.Mods)
+            {
+                string text = Windhawk.ThemeText(m[3]);
+                System.Collections.Generic.List<Windhawk.RegVal> vals = null;
+                try { vals = Windhawk.ThemeValues(text); } catch { }
+                Check(vals != null && vals.Count > 0, "windhawk: the embedded theme " + m[3] + " parses");
+                string file = System.IO.Path.Combine(themes, m[3]);
+                Check(System.IO.File.Exists(file) && text != null && Json.Write(Json.Parse(System.IO.File.ReadAllText(file, System.Text.Encoding.UTF8))) == Json.Write(Json.Parse(text)), "windhawk: the embedded theme " + m[3] + " is the file in windhawk\\themes");
+            }
+            var tb = Windhawk.Theme(Windhawk.Mods[0][3]);
+            Windhawk.RegVal click = tb.Find(delegate(Windhawk.RegVal v) { return v.Name == "clickThroughTaskbar"; });
+            Windhawk.RegVal themeName = tb.Find(delegate(Windhawk.RegVal v) { return v.Name == "theme"; });
+            Check(click != null && click.Type == 4 && click.Data.Length == 4 && themeName != null && themeName.Type == 1, "windhawk: a JSON number becomes REG_DWORD, a string REG_SZ");
+            var kinds = Windhawk.ThemeValues("{\"a\":true,\"b\":false,\"c\":7,\"d\":\"x\"}");
+            Check(kinds.Count == 4 && kinds[0].Type == 4 && BitConverter.ToInt32(kinds[0].Data, 0) == 1 && BitConverter.ToInt32(kinds[1].Data, 0) == 0 && BitConverter.ToInt32(kinds[2].Data, 0) == 7 && kinds[3].Type == 1, "windhawk: true/false and numbers are DWORD 1/0/n");
+            foreach (string bad in new string[] { "{\"a\":1.5}", "{\"a\":null}", "{\"a\":{}}", "{\"a\":[1]}", "{\"a\":-1}" })
+            {
+                bool threw = false;
+                try { Windhawk.ThemeValues(bad); } catch { threw = true; }
+                Check(threw, "windhawk: a theme with an odd value is refused: " + bad);
+            }
+
+            // windhawk.ini: только установленный Windhawk с настройками в HKLM\SOFTWARE\Windhawk
+            Check(Windhawk.Check(ini) == Windhawk.Done, "windhawk: the usual installed Windhawk is accepted");
+            Check(Windhawk.Check(ini.Replace("Portable=0", "Portable=1")) == Windhawk.Portable, "windhawk: a portable Windhawk is refused");
+            Check(Windhawk.Check(ini.Replace("HKLM\\SOFTWARE\\Windhawk", "HKCU\\Software\\Elsewhere")) == Windhawk.OtherKey, "windhawk: another registry key in windhawk.ini is refused");
+            Check(Windhawk.Check("[Storage]\r\nPortable=0\r\n") == Windhawk.OtherKey && Windhawk.Check("[Other]\r\nPortable=0\r\nRegistryKey=HKLM\\SOFTWARE\\Windhawk\r\n") == Windhawk.Portable, "windhawk: the key must be stated in [Storage]");
+            Check(Windhawk.Check(ini.Replace("HKLM\\SOFTWARE\\Windhawk", "hklm\\software\\windhawk")) == Windhawk.Done, "windhawk: the key is compared without case");
+
+            // Время смены настроек растёт всегда
+            Check(Windhawk.NextTime(null, 100) == 100 && Windhawk.NextTime(500, 100) == 501 && Windhawk.NextTime(99, 100) == 100 && Windhawk.NextTime(100, 100) == 101, "windhawk: SettingsChangeTime grows");
+            Check(Windhawk.NextTime(null, 0x80000005L) == 5, "windhawk: SettingsChangeTime is the unix time masked to 31 bits");
+            Check(Windhawk.Elevated("bogus") == Windhawk.BadArgs && Windhawk.Run("bogus") == Windhawk.BadArgs, "windhawk: an unknown action does nothing");
+
+            Func<System.Collections.Generic.List<Windhawk.RegVal>, System.Collections.Generic.List<Windhawk.RegVal>, bool> sameRaw = delegate(System.Collections.Generic.List<Windhawk.RegVal> a, System.Collections.Generic.List<Windhawk.RegVal> b)
+            {
+                if (a.Count != b.Count) return false;
+                foreach (var x in a)
+                {
+                    var y = b.Find(delegate(Windhawk.RegVal v) { return v.Name == x.Name; });
+                    if (y == null || y.Type != x.Type || Convert.ToBase64String(y.Data) != Convert.ToBase64String(x.Data)) return false;
+                }
+                return true;
+            };
+            Func<string, Microsoft.Win32.RegistryKey> mod = delegate(string id) { return Microsoft.Win32.Registry.CurrentUser.OpenSubKey(regPath + @"\Engine\Mods\" + id, true); };
+            Func<string, System.Collections.Generic.List<Windhawk.RegVal>> settingsOf = delegate(string id)
+            {
+                using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(regPath + @"\Engine\Mods\" + id + @"\Settings"))
+                    return k == null ? null : Windhawk.ReadAll(k);
+            };
+            Func<string, object> timeOf = delegate(string id) { using (var k = mod(id)) return k == null ? null : k.GetValue("SettingsChangeTime"); };
+            Func<string, ModLook> look = delegate(string id) { return Windhawk.Read().Mods.Find(delegate(ModState m) { return m.Id == id; }).Look; };
+
+            try
+            {
+                Windhawk.InstallOverride = inst;
+                Windhawk.DataOverride = data;
+                Windhawk.RegOverride = regPath;
+                Check(Windhawk.BackupFile.StartsWith(tmp, StringComparison.OrdinalIgnoreCase), "windhawk: the checks keep the backup in a temp folder");
+
+                // Нет Windhawk
+                Check(!Windhawk.Read().Found && Windhawk.Apply() == Windhawk.NoWindhawk && Windhawk.Restore() == Windhawk.NoWindhawk, "windhawk: no Windhawk — says so and writes nothing");
+                System.IO.Directory.CreateDirectory(inst);
+                // Переносной и с другим ключом: отказ ещё до реестра
+                System.IO.File.WriteAllText(System.IO.Path.Combine(inst, "windhawk.ini"), ini.Replace("Portable=0", "Portable=1"));
+                var portable = Windhawk.Read();
+                Check(portable.Found && portable.Problem == Windhawk.PortableText && !portable.Usable && Windhawk.Apply() == Windhawk.Portable, "windhawk: a portable Windhawk is not supported yet");
+                System.IO.File.WriteAllText(System.IO.Path.Combine(inst, "windhawk.ini"), ini.Replace("HKLM\\SOFTWARE\\Windhawk", "HKCU\\Software\\Elsewhere"));
+                Check(Windhawk.Apply() == Windhawk.OtherKey && Windhawk.Restore() == Windhawk.OtherKey && Windhawk.Read().Problem == Windhawk.OtherKeyText, "windhawk: another registry key — refused");
+                Check(Microsoft.Win32.Registry.CurrentUser.OpenSubKey(regPath) == null && !System.IO.Directory.Exists(data), "windhawk: a refusal touches neither the registry nor the backup folder");
+                System.IO.File.WriteAllText(System.IO.Path.Combine(inst, "windhawk.ini"), ini);
+
+                // Ни одного мода
+                Microsoft.Win32.Registry.CurrentUser.CreateSubKey(regPath + @"\Engine\Mods").Close();
+                var none = Windhawk.Read();
+                Check(none.Usable && none.Mods.Count == 3 && none.Mods.TrueForAll(delegate(ModState m) { return m.Look == ModLook.Missing; }) && !none.CanApply && !none.Backup, "windhawk: no mods — each says it is not installed");
+                Check(Windhawk.Apply() == Windhawk.NoMods, "windhawk: nothing to apply to");
+
+                // Панель задач: своя тема, длинный массив, строка без нуля, двоичное значение; время «из будущего».
+                // Центр уведомлений: настроек ещё нет. «Пуска» нет совсем.
+                using (var k = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(regPath + @"\Engine\Mods\" + taskbar))
+                {
+                    k.SetValue("Disabled", 0, Microsoft.Win32.RegistryValueKind.DWord);
+                    k.SetValue("SettingsChangeTime", 0x7ffffff0, Microsoft.Win32.RegistryValueKind.DWord);
+                    using (var s = k.CreateSubKey("Settings"))
+                    {
+                        s.SetValue("theme", "TranslucentTaskbar");
+                        for (int i = 0; i < 30; i++) s.SetValue("styleConstants[" + i + "]", "mine" + i);
+                        Windhawk.WriteRaw(s, new Windhawk.RegVal { Name = "nozero", Type = 1, Data = System.Text.Encoding.Unicode.GetBytes("abc") });
+                        s.SetValue("flag", 7, Microsoft.Win32.RegistryValueKind.DWord);
+                        s.SetValue("bin", new byte[] { 1, 2, 3 }, Microsoft.Win32.RegistryValueKind.Binary);
+                    }
+                }
+                using (var k = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(regPath + @"\Engine\Mods\" + notif)) k.SetValue("Disabled", 0, Microsoft.Win32.RegistryValueKind.DWord);
+                var taskbarBefore = settingsOf(taskbar);
+                var fresh = Windhawk.Read();
+                Check(look(taskbar) == ModLook.Custom && look(notif) == ModLook.Custom && look(start) == ModLook.Missing && fresh.CanApply && !fresh.Update && !fresh.Backup, "windhawk: before applying — own look, no backup");
+
+                Windhawk.Trace = new System.Collections.Generic.List<string>();
+                Check(Windhawk.Apply() == Windhawk.Done, "windhawk: apply");
+                var after = settingsOf(taskbar);
+                Check(after != null && sameRaw(after, tb), "windhawk: the taskbar settings are exactly the theme, with its types");
+                Check(after != null && !after.Exists(delegate(Windhawk.RegVal v) { return v.Name == "styleConstants[11]" || v.Name == "styleConstants[29]" || v.Name == "nozero"; }), "windhawk: the tail of the old long array is gone");
+                Check(sameRaw(settingsOf(notif), Windhawk.Theme(Windhawk.Mods[2][3])), "windhawk: the notification center gets its theme");
+                Check(timeOf(taskbar) is int && (int)timeOf(taskbar) == 0x7ffffff1 && timeOf(notif) is int && (int)timeOf(notif) > 0x60000000, "windhawk: SettingsChangeTime is newer than before");
+                Check(mod(start) == null, "windhawk: a mod that is not installed is skipped");
+                var tr = Windhawk.Trace;
+                Check(tr.IndexOf("backup") >= 0 && tr.IndexOf("backup") < tr.IndexOf("clear " + taskbar), "windhawk: the backup is written before the registry");
+                foreach (string id in new string[] { taskbar, notif })
+                {
+                    int t = tr.IndexOf("time " + id), lastSet = tr.FindLastIndex(delegate(string s) { return s.StartsWith("set " + id + " "); });
+                    Check(t > lastSet && lastSet > tr.IndexOf("clear " + id) && tr.IndexOf("clear " + id) >= 0, "windhawk: SettingsChangeTime is written last for " + id);
+                }
+                Windhawk.Trace = null;
+                Check(System.IO.File.Exists(Windhawk.BackupFile), "windhawk: the backup is kept");
+                var saved = Windhawk.ParseBackup(System.IO.File.ReadAllText(Windhawk.BackupFile));
+                Check(saved.Count == 2 && saved.ContainsKey(taskbar) && saved.ContainsKey(notif) && !saved.ContainsKey(start), "windhawk: the backup has only the mods that were there");
+                Check(saved.ContainsKey(taskbar) && saved[taskbar].HadSettings && saved[taskbar].ChangeTime == 0x7ffffff0 && sameRaw(saved[taskbar].Values, taskbarBefore), "windhawk: the backup keeps the values, types and the old SettingsChangeTime");
+                Check(saved.ContainsKey(notif) && !saved[notif].HadSettings && saved[notif].ChangeTime == null, "windhawk: the backup remembers there were no settings");
+                Check(Windhawk.IsLocked(Windhawk.DataDir) && Windhawk.IsLocked(System.IO.Path.GetDirectoryName(Windhawk.DataDir)), "windhawk: the backup folder is writable only by administrators and the system");
+                var applied = Windhawk.Read();
+                Check(look(taskbar) == ModLook.Ours && look(notif) == ModLook.Ours && applied.Backup && !applied.CanApply && !applied.Update, "windhawk: after applying — the dev.txt look");
+
+                // Повторное применение резерв не трогает
+                string backupText = System.IO.File.ReadAllText(Windhawk.BackupFile);
+                using (var s = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(regPath + @"\Engine\Mods\" + taskbar + @"\Settings", true)) s.SetValue("styleConstants[0]", "dtBg=#000000");
+                var newer = Windhawk.Read();
+                Check(look(taskbar) == ModLook.Newer && newer.Update && newer.CanApply, "windhawk: values that differ after applying mean a new version of the look");
+                Check(Windhawk.Apply() == Windhawk.Done && System.IO.File.ReadAllText(Windhawk.BackupFile) == backupText && look(taskbar) == ModLook.Ours, "windhawk: applying again leaves the backup alone");
+                // Выключенный мод
+                using (var k = mod(taskbar)) k.SetValue("Disabled", 1, Microsoft.Win32.RegistryValueKind.DWord);
+                Check(look(taskbar) == ModLook.Disabled, "windhawk: a disabled mod says so");
+                using (var k = mod(taskbar)) k.SetValue("Disabled", 0, Microsoft.Win32.RegistryValueKind.DWord);
+                // Пустые лишние значения оформлению не мешают, непустые — уже своё
+                using (var s = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(regPath + @"\Engine\Mods\" + notif + @"\Settings", true)) s.SetValue("styleConstants[99]", "");
+                Check(look(notif) == ModLook.Ours, "windhawk: an extra empty value does not change the look");
+                using (var s = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(regPath + @"\Engine\Mods\" + notif + @"\Settings", true)) s.SetValue("xamlDiagnosticsHandling", "alert");
+                Check(look(notif) == ModLook.Newer, "windhawk: an extra value is not the dev.txt look");
+
+                // «Пуск» поставили позже: попадает в резерв, прежние записи резерва не меняются
+                using (var k = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(regPath + @"\Engine\Mods\" + start))
+                using (var s = k.CreateSubKey("Settings")) s.SetValue("theme", "TranslucentStartMenu");
+                var startBefore = settingsOf(start);
+                Check(Windhawk.Apply() == Windhawk.Done, "windhawk: apply with the start menu mod");
+                var saved2 = Windhawk.ParseBackup(System.IO.File.ReadAllText(Windhawk.BackupFile));
+                Check(saved2.Count == 3 && saved2.ContainsKey(start) && sameRaw(saved2[taskbar].Values, taskbarBefore) && saved2[taskbar].ChangeTime == 0x7ffffff0, "windhawk: a mod installed later joins the backup, the others keep theirs");
+                Check(sameRaw(settingsOf(start), Windhawk.Theme(Windhawk.Mods[1][3])), "windhawk: the start menu gets its theme");
+
+                // Настройки только для пользователя (Windhawk 2.0): не пишем
+                using (var k = mod(notif))
+                {
+                    k.SetValue("UserScoped", 1, Microsoft.Win32.RegistryValueKind.DWord);
+                    using (var s = k.OpenSubKey("Settings", true)) s.SetValue("theme", "Mine");
+                }
+                var notifMine = settingsOf(notif);
+                Check(look(notif) == ModLook.UserScoped, "windhawk: user-scoped settings are recognised");
+                Check(Windhawk.Apply() == Windhawk.Done && sameRaw(settingsOf(notif), notifMine), "windhawk: a user-scoped mod is not written");
+                using (var k = mod(notif)) k.DeleteValue("UserScoped");
+
+                // Испорченный резерв: ничего не меняется
+                System.IO.File.WriteAllText(System.IO.Path.Combine(tmp, "keep.json"), System.IO.File.ReadAllText(Windhawk.BackupFile));
+                System.IO.File.WriteAllText(Windhawk.BackupFile, "{\"mods\":{\"some-other-mod\":{\"settings\":true,\"values\":[]}}}");
+                var tbNow = settingsOf(taskbar);
+                Check(Windhawk.Restore() == Windhawk.BadBackup && sameRaw(settingsOf(taskbar), tbNow), "windhawk: a backup naming another mod is refused");
+                System.IO.File.WriteAllText(Windhawk.BackupFile, System.IO.File.ReadAllText(System.IO.Path.Combine(tmp, "keep.json")));
+
+                // Вернуть как было: значения и типы байт в байт, время новое, резерв удалён
+                Check(Windhawk.Restore() == Windhawk.Done, "windhawk: restore");
+                Check(sameRaw(settingsOf(taskbar), taskbarBefore), "windhawk: restore brings back the taskbar values and types byte for byte");
+                Check(settingsOf(notif) == null, "windhawk: restore removes settings that were not there");
+                Check(sameRaw(settingsOf(start), startBefore), "windhawk: restore brings back the start menu");
+                Check(timeOf(taskbar) is int && (int)timeOf(taskbar) > 0x7ffffff1, "windhawk: restore writes a new SettingsChangeTime");
+                Check(!System.IO.File.Exists(Windhawk.BackupFile) && !Windhawk.Read().Backup, "windhawk: after restoring the backup is gone");
+                Check(Windhawk.Restore() == Windhawk.NoBackup, "windhawk: nothing to restore without a backup");
+                Check(look(taskbar) == ModLook.Custom, "windhawk: after restoring — own look again");
+
+                // Демо-состояния для снимков
+                Check(!Windhawk.Demo("none").Found && Windhawk.Demo("portable").Problem != null && Windhawk.Demo("").Update && Windhawk.Demo("fresh").CanApply && !Windhawk.Demo("fresh").Backup, "windhawk: demo states");
+            }
+            finally
+            {
+                Windhawk.InstallOverride = null; Windhawk.DataOverride = null; Windhawk.RegOverride = null; Windhawk.Trace = null;
+                try { Microsoft.Win32.Registry.CurrentUser.DeleteSubKeyTree(testRoot, false); } catch { }
+                try
+                {
+                    using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\dev.txt-test"))
+                        if (k != null && k.SubKeyCount == 0 && k.ValueCount == 0) { k.Close(); Microsoft.Win32.Registry.CurrentUser.DeleteSubKey(@"Software\dev.txt-test", false); }
+                }
+                catch { }
+                try { System.IO.Directory.Delete(tmp, true); } catch { }
+            }
+            Check(Microsoft.Win32.Registry.CurrentUser.OpenSubKey(testRoot) == null && !System.IO.Directory.Exists(tmp), "windhawk: the checks leave nothing behind");
         }
 
         // Разбор и правка JSON с сохранением текста: всё, кроме изменённого, остаётся байт в байт
@@ -923,6 +1134,7 @@ namespace DevTxt.Core
             DiscordChecks();
             JsonDocChecks();
             SteamChecks();
+            WindhawkChecks();
             BlockMapChecks();
 
             // Набор (тема и плагин для Steam): принимается только в папку Steam и раскладывается строго по своим местам

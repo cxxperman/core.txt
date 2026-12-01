@@ -1,4 +1,4 @@
-// core.txt — лаунчер dev.txt: одно окно для всех приложений: поставить, обновить, запустить.
+﻿// core.txt — лаунчер dev.txt: одно окно для всех приложений: поставить, обновить, запустить.
 // Ключи для проверки:
 //   --demo              выдуманные состояния приложений; сеть и диск не трогаются
 //   --shot файл.png     нарисовать окно в файл и выйти (обычно вместе с --demo)
@@ -502,6 +502,31 @@ namespace DevTxt.Core
                 Check(fresh.Usable && fresh.Ours.Count == 2 && fresh.Ours.TrueForAll(delegate(OurMod m) { return m.Look == OurLook.Missing && m.Latest != null; }) && fresh.CanInstall && !fresh.AnyInstalled && !fresh.Backup, "windhawk: before installing — both mods are missing");
                 Check(fresh.OriginalsOn.Count == 5 && fresh.OriginalsOn.Contains("Dark mode context menus") && !fresh.OriginalsOn.Contains("Windows 11 Start Menu Styler"), "windhawk: the enabled originals are listed (no Disabled means enabled)");
 
+                // Глобальные правила движка (Engine\Settings): читаются, но никогда не пишутся
+                Check(!fresh.ShellOnly && fresh.Missing.Count == 0, "windhawk: no Engine\\Settings — not shell-only, nothing missing");
+                string engPath = regPath + @"\Engine\Settings";
+                Action<string, string> setEngine = delegate(string include, string exclude)
+                {
+                    using (var k = hkcu.CreateSubKey(engPath))
+                    {
+                        if (include != null) k.SetValue("Include", include); else k.DeleteValue("Include", false);
+                        if (exclude != null) k.SetValue("Exclude", exclude); else k.DeleteValue("Exclude", false);
+                    }
+                };
+                setEngine(null, "");
+                Check(!Windhawk.Read().ShellOnly, "windhawk: an empty global Exclude — not shell-only");
+                setEngine("explorer.exe", " Foo.exe | * ");
+                var shell = Windhawk.Read();
+                Check(shell.ShellOnly && shell.Missing.Count == 1 && shell.Missing[0] == "SndVol.exe", "windhawk: '*' among other global Exclude items — shell-only; the process missing from Include is named");
+                setEngine("EXPLORER.exe|sndvol.EXE", "*");
+                shell = Windhawk.Read();
+                Check(shell.ShellOnly && shell.Missing.Count == 0, "windhawk: Include covers the style mod's processes (any case) — nothing missing");
+                setEngine("explorer.exe", "foo.exe|*");
+                var shellFoo = Windhawk.Read();
+                Check(shellFoo.ShellOnly && shellFoo.Sig() != shell.Sig(), "windhawk: 'foo.exe|*' — shell-only, and the section signature sees the change");
+                setEngine("explorer.exe|SndVol.exe", "*");
+                string engineBefore = dump(engPath);
+
                 // Отказы без единой записи: Проводник работает, файл подменён или пропал, манифест испорчен
                 explorerUp = true;
                 Check(Windhawk.Install(dl) == Windhawk.ExplorerUp && Windhawk.Restore() == Windhawk.NoBackup, "windhawk: with Explorer running nothing is installed");
@@ -568,6 +593,8 @@ namespace DevTxt.Core
                 Check(Windhawk.IsLocked(Windhawk.DataDir) && Windhawk.IsLocked(System.IO.Path.GetDirectoryName(Windhawk.DataDir)), "windhawk: the backup folder is writable only by administrators and the system");
                 var installed = Windhawk.Read();
                 Check(installed.Ours.TrueForAll(delegate(OurMod m) { return m.Look == OurLook.Current; }) && installed.OriginalsOn.Count == 0 && installed.Backup && !installed.Legacy && !installed.CanInstall && Windhawk.LookText(installed.Ours[0]) == "версия 1.1.1", "windhawk: after installing — both current, nothing to do");
+
+                Check(dump(engPath) == engineBefore && installed.ShellOnly && installed.Missing.Count == 0, "windhawk: installing leaves Engine\\Settings as it was");
 
                 // Повторная установка той же версии: ни одной записи
                 string afterInstall = dump(modsPath), filesAfter = files();

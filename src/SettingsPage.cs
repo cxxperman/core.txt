@@ -704,8 +704,18 @@ namespace DevTxt.Core
             {
                 var st = new Status();
                 st.Set(Windhawk.LookText(m), m.Look == OurLook.Current ? Status.Kind.Ok : m.Look == OurLook.Newer ? Status.Kind.Warn : Status.Kind.None);
-                Row(m.Hint, "Мод «" + m.Name + "»", st.Root);
+                var modRow = Row(m.Hint, "Мод «" + m.Name + "»", st.Root);
+                if (wh.ShellOnly && m.Id == Windhawk.AppsId)
+                {
+                    // Пользователь сам ограничил Windhawk оболочкой (например, из-за античитов): мод «во всех программах» живёт только в Проводнике
+                    var s = new Status();
+                    s.Root.Margin = new Thickness(0, 5, 0, 0); s.Root.HorizontalAlignment = HorizontalAlignment.Left;
+                    s.Set("Windhawk ограничен процессами оболочки — тёмные меню и размеры файлов работают только в Проводнике", Status.Kind.None);
+                    modRow.Text.Children.Add(s.Root);
+                }
             }
+            if (wh.Missing.Count > 0)
+                Row("Windhawk не пускает моды в: " + string.Join(", ", wh.Missing.ToArray()) + " — часть оформления там работать не будет", "Добавьте их в «Включить» в настройках Windhawk", null);
             if (wh.OriginalsOn.Count > 0)
             {
                 var st = new Status();

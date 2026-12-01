@@ -44,6 +44,8 @@ namespace DevTxt.Core
         public bool Backup, Legacy, UiOpen;   // Legacy — резерв от core.txt 0.10 (темы для оригинальных модов)
         public List<OurMod> Ours = new List<OurMod>();
         public List<string> OriginalsOn = new List<string>();   // оригиналы, которые ещё включены: при установке выключатся
+        public bool ShellOnly;   // глобальный Exclude Windhawk содержит «*»: моды работают только там, где разрешает Include
+        public List<string> Missing = new List<string>();   // процессы нашего мода оформления, которых нет в глобальном Include (при ShellOnly)
 
         public bool Usable { get { return Found && Problem == null; } }
         public bool AnyInstalled { get { return Ours.Exists(delegate(OurMod m) { return m.Installed; }); } }
@@ -60,6 +62,8 @@ namespace DevTxt.Core
             sb.Append(Found).Append('|').Append(Problem).Append('|').Append(Backup).Append('|').Append(Legacy).Append('|').Append(UiOpen);
             foreach (var m in Ours) sb.Append('|').Append(m.Id).Append('=').Append(m.Look).Append(',').Append(m.Version).Append(',').Append(m.Latest).Append(',').Append(m.ThemeOld);
             foreach (string o in OriginalsOn) sb.Append("|on=").Append(o);
+            sb.Append("|shell=").Append(ShellOnly);
+            foreach (string o in Missing) sb.Append("|missing=").Append(o);
             return sb.ToString();
         }
     }
@@ -1308,9 +1312,43 @@ namespace DevTxt.Core
                 foreach (var o in Originals)
                     using (var k = mods != null ? mods.OpenSubKey(o[0]) : null)
                         if (k != null && On(k)) st.OriginalsOn.Add(o[1]);
+                // Общие правила движка поверх правил модов — только чтение; нет ключа — не ошибка
+                try
+                {
+                    using (var es = root != null ? root.OpenSubKey(@"Engine\Settings") : null)
+                    {
+                        ModRelease sr = rel != null ? rel.Of(StyleId) : null;
+                        Shell(es != null ? es.GetValue("Include") as string : null, es != null ? es.GetValue("Exclude") as string : null, sr != null ? sr.Include : null, st);
+                    }
+                }
+                catch { }
             }
             try { st.UiOpen = UiRunning(UiDir(dir, ini)); } catch { }
             return st;
+        }
+
+        static List<string> Items(string list)
+        {
+            var r = new List<string>();
+            if (list != null) foreach (string s in list.Split('|')) { string t = s.Trim(); if (t != "") r.Add(t); }
+            return r;
+        }
+
+        static bool Has(List<string> list, string name)
+        {
+            return list.Exists(delegate(string s) { return string.Equals(s, name, StringComparison.OrdinalIgnoreCase); });
+        }
+
+        // Глобальные Include/Exclude движка: ShellOnly — в Exclude есть «*» (Windhawk пускает моды только туда, куда
+        // сказано в Include); Missing — процессы мода оформления (его Include), которых в глобальном Include нет
+        public static void Shell(string include, string exclude, string styleInclude, WindhawkState st)
+        {
+            st.ShellOnly = Has(Items(exclude), "*");
+            st.Missing = new List<string>();
+            if (!st.ShellOnly) return;
+            List<string> allowed = Items(include);
+            if (Has(allowed, "*")) return;
+            foreach (string p in Items(styleInclude)) if (!Has(allowed, p) && !Has(st.Missing, p)) st.Missing.Add(p);
         }
 
         // Версия have старее latest (неразборчивая — тоже старее)
@@ -1384,7 +1422,8 @@ namespace DevTxt.Core
         // CORE_DEMO_WINDHAWK: пусто — «оформление» старее релиза, «программы» свежие, резерв есть; fresh — ничего
         // не установлено, оригиналы включены; confirm — то же, и раздел спрашивает подтверждение; done — всё свежее;
         // off — «программы» выключены, один оригинал снова включён; legacy — остался резерв 0.10; ui — и окно Windhawk
-        // открыто; none — Windhawk не найден; portable — переносной; engine2 — Windhawk 2
+        // открыто; none — Windhawk не найден; portable — переносной; engine2 — Windhawk 2; shellonly — Windhawk
+        // ограничен процессами оболочки; shellonly-missing — и одного нужного процесса в его списке нет
         public static WindhawkState Demo(string kind)
         {
             var st = new WindhawkState { Found = kind != "none" };
@@ -1410,6 +1449,8 @@ namespace DevTxt.Core
             }
             if (none) foreach (var o in Originals) if (o[0] != "windows-11-file-explorer-styler") st.OriginalsOn.Add(o[1]);
             if (kind == "off") st.OriginalsOn.Add(Originals[5][1]);
+            if (kind == "shellonly" || kind == "shellonly-missing") st.ShellOnly = true;
+            if (kind == "shellonly-missing") st.Missing.Add("StartMenuExperienceHost.exe");
             return st;
         }
     }

@@ -3,6 +3,9 @@
 //   --demo              выдуманные состояния приложений; сеть и диск не трогаются
 //   --shot файл.png     нарисовать окно в файл и выйти (обычно вместе с --demo)
 //   --motion папка      вместе с --demo: показать окно, проиграть все действия и сложить кадры движения в папку
+//   --record папка [--scene hero|setup|settings|menu]   сам включает --demo: пишет сцену кадрами 0001.png, 0002.png…
+//                       по 25 в секунду для гифок README, ничего не показывая на экране (окно далеко за краем, без
+//                       фокуса); сеть, хаб, реестр и настройки не трогаются. menu — один кадр
 //   --page имя          открыть сразу страницу: scenarios, settings, welcome или раздел настроек — general, games, keys,
 //                       replace, windows, app:<приложение>; --scroll N — прокрутить её (для снимков)
 //   --menu              вместе с --demo --shot: нарисовать меню значка в трее вместо окна
@@ -62,6 +65,14 @@ namespace DevTxt.Core
             if (args.Length == 4 && args[0] == "--fetch") return SelfTest.Fetch(args[1], args[2], args[3]);
             if (args.Length == 4 && args[0] == "--range") return SelfTest.RangeNow(args[1], args[2], args[3]);
             if (args.Length == 5 && args[0] == "--patch") return SelfTest.PatchNow(args[1], args[2], args[3], args[4]);
+            // Запись сцен для README: только выдуманные данные, окно вне экрана; без мьютекса — рядом с работающим core.txt
+            string record = null, scene = null;
+            for (int i = 0; i + 1 < args.Length; i++)
+            {
+                if (args[i] == "--record") record = args[i + 1];
+                if (args[i] == "--scene") scene = args[i + 1];
+            }
+            if (record != null) return Recorder.Run(record, scene);
 
             int page = 0;
             string section = null;   // раздел настроек
@@ -1162,6 +1173,7 @@ namespace DevTxt.Core
         {
             Check(State.FilePath.StartsWith(System.IO.Path.GetTempPath(), StringComparison.OrdinalIgnoreCase), "the self-test keeps its state in a temporary folder");
             MotionChecks();
+            Check(Recorder.SceneName(null) == "hero" && Recorder.SceneName("menu") == "menu" && Recorder.SceneName("nope") == null, "--record knows its scenes and starts with hero by default");
             var apps = Catalog.Read(@"{ ""apps"": [
                 { ""id"": ""one"", ""name"": ""One"", ""kind"": ""portable"", ""repo"": ""cxxperman/one"", ""asset"": ""One.exe"", ""exe"": ""One.exe"", ""process"": ""One"", ""color"": ""#F08A4B"" },
                 { ""id"": ""two"", ""name"": ""Two"", ""kind"": ""installer"", ""repo"": ""cxxperman/two"", ""asset"": ""Two-Setup-*.exe"", ""installed"": ""%TEMP%\\two.exe"" },

@@ -112,7 +112,7 @@ namespace DevTxt.Core
             catch { return false; }
         }
 
-        static string Embedded()
+        internal static string Embedded()
         {
             using (var s = typeof(Catalog).Assembly.GetManifestResourceStream("Core.catalog.json"))
             using (var r = new StreamReader(s, Encoding.UTF8)) return r.ReadToEnd();

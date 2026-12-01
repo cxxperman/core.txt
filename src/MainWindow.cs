@@ -17,7 +17,7 @@ using System.Windows.Threading;
 
 namespace DevTxt.Core
 {
-    class MainWindow : Window
+    partial class MainWindow : Window
     {
         const double W = 1120, H = 720;
         const int PApps = 0, PScenarios = 1, PSettings = 2, PWelcome = 3;

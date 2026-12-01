@@ -1,0 +1,46 @@
+// ==WindhawkModSettings==
+/*
+- disableNewStartMenuLayout: ""
+  $name: Start menu layout
+  $description: >-
+    Allows to revert to the classic Start menu layout on supported Windows
+    versions, or to select an alternative layout.
+  $options:
+  - "": Default for the selected theme
+  - default: Windows default
+  - disableNewLayoutKeepPhoneLink: Classic layout (removed in 26100.8524)
+  - legacyClassicLayout: Legacy classic layout (removed in 26100.8328)
+  - forceNewLayout: Force new layout (if available)
+  - newLayoutSideBySide: New layout + side by side
+- styleConstants: [""]
+  $name: Style constants
+  $description: >-
+    Some themes support style constants for customization, such as colors. Refer
+    to the theme page for available constants. For technical details, refer to
+    the mod description.
+- controlStyles:
+  - - target: ""
+      $name: Target
+    - styles: [""]
+      $name: Styles
+  $name: Control styles
+- themeResourceVariables: [""]
+  $name: Resource variables
+  $description: >-
+    Use "Key=Value" to override an existing resource with a new value.
+
+    Use "Key@Dark=Value" or "Key@Light=Value" to define theme-aware resources
+    that can be referenced with {ThemeResource Key} in styles.
+
+    The ":=" syntax can be used to set a XAML value. For details, refer to the
+    mod description.
+- webContentStyles:
+  - - target: ""
+      $name: Target
+    - styles: [""]
+      $name: Styles
+  $name: Search WebView styles
+- webContentCustomJs: ""
+  $name: Search WebView custom JavaScript code
+*/
+// ==/WindhawkModSettings==

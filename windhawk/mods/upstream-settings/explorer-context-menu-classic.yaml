@@ -1,0 +1,9 @@
+// ==WindhawkModSettings==
+/*
+- overrideWithCtrl: true
+  $name: Override with Ctrl
+  $description: >-
+    If enabled, you can hold the Ctrl key to temporarily disable the mod and
+    open the new menu
+*/
+// ==/WindhawkModSettings==

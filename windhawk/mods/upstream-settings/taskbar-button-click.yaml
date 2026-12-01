@@ -1,0 +1,27 @@
+// ==WindhawkModSettings==
+/*
+- multipleItemsBehavior: closeAll
+  $name: Multiple items behavior
+  $description: >-
+    You can choose the desired behavior for middle clicking on a group of
+    windows
+  $options:
+  - closeAll: Close all windows
+  - closeForeground: Close foreground window
+  - none: Do nothing
+- keysToEndTask:
+  - Ctrl: true
+  - Alt: false
+  $name: Keys to end task
+  $description: >-
+    A combination of keys that can be pressed while middle clicking to
+    forcefully end the running task
+
+    Note: This option won't have effect on a group of taskbar items
+- oldTaskbarOnWin11: false
+  $name: Customize the old taskbar on Windows 11
+  $description: >-
+    Enable this option to customize the old taskbar on Windows 11 (if using
+    ExplorerPatcher or a similar tool).
+*/
+// ==/WindhawkModSettings==

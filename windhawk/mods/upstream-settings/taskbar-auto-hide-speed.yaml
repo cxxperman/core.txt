@@ -1,0 +1,44 @@
+// ==WindhawkModSettings==
+/*
+- showSpeedup: 250
+  $name: Show animation speedup
+  $description: In percentage of the original speed.
+- hideSpeedup: 250
+  $name: Hide animation speedup
+  $description: In percentage of the original speed.
+- showEasing: linear
+  $name: Show animation curve
+  $description: Has no effect on the new Windows 11 auto-hide animation.
+  $options:
+  - linear: Linear (default)
+  - easeOutCubic: Ease-out
+  - easeOutQuint: Ease-out strong
+  - easeInOutCubic: Ease-in-out
+- hideEasing: sameAsShow
+  $name: Hide animation curve
+  $description: Has no effect on the new Windows 11 auto-hide animation.
+  $options:
+  - sameAsShow: Same as show animation curve
+  - linear: Linear
+  - easeOutCubic: Ease-out
+  - easeOutQuint: Ease-out strong
+  - easeInOutCubic: Ease-in-out
+- vsync: true
+  $name: Sync to display refresh rate
+  $description: >-
+    Step the animation once per screen refresh for the smoothest motion. When
+    disabled, the frame rate below is used. Has no effect on the new Windows 11
+    auto-hide animation.
+- frameRate: 90
+  $name: Animation frame rate
+  $description: >-
+    Frames per second, used when syncing to the display refresh rate is
+    disabled. Higher frame rate will use more CPU. Has no effect on the new
+    Windows 11 auto-hide animation.
+- oldTaskbarOnWin11: false
+  $name: Customize the old taskbar on Windows 11
+  $description: >-
+    Enable this option to customize the old taskbar on Windows 11 (if using
+    ExplorerPatcher or a similar tool).
+*/
+// ==/WindhawkModSettings==

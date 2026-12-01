@@ -1,0 +1,38 @@
+// ==WindhawkModSettings==
+/*
+- hideVolumeIcon: false
+  $name: Hide volume icon
+- hideNetworkIcon: false
+  $name: Hide network icon
+- hideBatteryIcon: false
+  $name: Hide battery icon
+- grayscaleBatteryIcon: false
+  $name: Grayscale battery icon
+  $description: >-
+    Show the battery icon using the standard text color instead of its colored
+    (e.g. green/yellow) variant.
+- hideMicrophoneIcon: false
+  $name: Hide microphone icon
+- hideGeolocationIcon: false
+  $name: Hide location (e.g. GPS) icon
+- hideStudioEffectsIcon: false
+  $name: Hide Studio Effects icon
+- hideRecallIcon: false
+  $name: Hide Recall icon
+- hideLanguageBar: false
+  $name: Hide language bar
+- hideLanguageSupplementaryIcons: false
+  $name: Hide language supplementary icons
+- hideBellIcon: never
+  $name: Hide bell icon
+  $options:
+  - never: Never
+  - whenInactive: When there are no new notifications
+  - whenInactiveAndNoDnd: >-
+      When there are no new notifications and "Do not disturb" is off
+  - always: Always
+- showDesktopButtonWidth: 12
+  $name: '"Show desktop" button width'
+  $description: With the vertical taskbar, sets the button height.
+*/
+// ==/WindhawkModSettings==

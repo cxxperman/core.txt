@@ -1,0 +1,10 @@
+{
+  "darkMenus.enabled": 1,
+  "darkMenus.AppMode": "AllowDark",
+  "darkMenus.TranslucentFlyoutsFix": 0,
+  "fileSizes.enabled": 1,
+  "fileSizes.calculateFolderSizes": "disabled",
+  "fileSizes.sortSizesMixFolders": 1,
+  "fileSizes.disableKbOnlySizes": "1",
+  "fileSizes.useIecTerms": 0
+}

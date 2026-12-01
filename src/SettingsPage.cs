@@ -4,7 +4,7 @@
 // и новое приложение получает страницу настроек, ничего не рисуя само.
 // Пункт с полем section показывается не на странице приложения, а на общей: «Игры» (games) или «Общие» — группы
 // «Запуск и обновления» (startup) и «Связь между приложениями» (family). Здесь же страницы «Клавиши»
-// и «Оформление Windows» (темы dev.txt для модов Windhawk, сама работа с Windhawk — в Windhawk.cs).
+// и «Оформление Windows» (моды dev.txt для Windhawk, сама работа с Windhawk — в Windhawk.cs).
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -314,6 +314,8 @@ namespace DevTxt.Core
             {
                 parts.Add(wh == null ? "?" : wh.Sig());
                 parts.Add(whBusy ?? "");
+                parts.Add(whStage ?? "");
+                parts.Add(whConfirm ?? "");
                 parts.Add(whNote ?? "");
                 return string.Join("\u0002", parts.ToArray());
             }
@@ -628,7 +630,9 @@ namespace DevTxt.Core
         WindhawkState wh;                       // что известно о Windhawk; null — ещё не прочитано
         bool whReading;
         DateTime whReadAt = DateTime.MinValue;
-        string whBusy;                          // идёт действие: "apply" или "restore"
+        string whConfirm;                       // ждём подтверждения: "install" или "restore"
+        string whBusy;                          // идёт действие: "install" или "restore"
+        string whStage;                         // что сейчас делается: скачиваю, жду разрешения…
         string whNote;                          // чем кончилось последнее действие
         bool whOk;
 
@@ -637,7 +641,13 @@ namespace DevTxt.Core
         {
             if (whReading) return;
             whReadAt = DateTime.UtcNow;
-            if (w.DemoMode) { wh = Windhawk.Demo(Environment.GetEnvironmentVariable("CORE_DEMO_WINDHAWK") ?? ""); return; }
+            if (w.DemoMode)
+            {
+                string kind = Environment.GetEnvironmentVariable("CORE_DEMO_WINDHAWK") ?? "";
+                wh = Windhawk.Demo(kind);
+                if (kind == "confirm" && wh.CanInstall && whBusy == null && whNote == null) whConfirm = "install";
+                return;
+            }
             whReading = true;
             WindhawkState got = null;
             try { got = await Task.Run(delegate { return Windhawk.Read(); }); }
@@ -647,20 +657,34 @@ namespace DevTxt.Core
             if (Section == "windows" && Root.Visibility == Visibility.Visible) Render();
         }
 
-        // Применить или вернуть: отдельный запуск core.txt с правами администратора, один запрос Windows на действие
+        // Установить или вернуть: Проводник останавливается, отдельный запуск core.txt с правами администратора
+        // делает своё (один запрос Windows на действие), и Проводник запускается снова
         async void WindhawkAct(string action)
         {
             if (whBusy != null) return;
+            whConfirm = null;
             if (w.DemoMode) { whNote = "Это демо: ничего не меняется"; whOk = false; Render(); return; }
             whBusy = action;
+            whStage = action == "install" ? "Скачиваю моды…" : "Останавливаю Проводник…";
             whNote = null;
             Render();
-            int code = await Task.Run(delegate { return Windhawk.Run(action); });
+            var ui = Root.Dispatcher;
+            Action<string> stage = delegate(string s)
+            {
+                ui.BeginInvoke(new Action(delegate { if (whBusy != null) { whStage = s; Render(); } }));
+            };
+            int code = await Task.Run(delegate { return Windhawk.Run(action, stage); });
             whBusy = null;
+            whStage = null;
             whNote = Windhawk.Said(code, action, out whOk);
             whReadAt = DateTime.MinValue;   // что получилось — видно только по реестру: перечитываем
             ReadWindhawk();
             Render();
+        }
+
+        static void OpenSite()
+        {
+            try { using (System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(Windhawk.Site) { UseShellExecute = true })) { } } catch { }
         }
 
         void WindowsSection()
@@ -669,42 +693,65 @@ namespace DevTxt.Core
             if (!wh.Found)
             {
                 var site = new Btn();
-                site.Set("Открыть windhawk.net", null, true, delegate
-                {
-                    try { using (System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(Windhawk.Site) { UseShellExecute = true })) { } } catch { }
-                });
-                Row("Windhawk не найден", "Оформление ставится через Windhawk — бесплатную программу для настройки Windows. Установите её и моды для панели задач, «Пуска» и центра уведомлений, затем вернитесь сюда", site.Root);
+                site.Set("Открыть windhawk.net", null, true, OpenSite);
+                Row("Windhawk не найден", "Оформление ставится через Windhawk — бесплатную программу для настройки Windows. Установите её и вернитесь сюда: моды dev.txt core.txt поставит сам", site.Root);
                 return;
             }
-            if (wh.Problem != null) { Row(wh.Problem, "core.txt умеет работать только с обычной установкой Windhawk", null); return; }
+            if (wh.Problem != null) { Row(wh.Problem, "core.txt умеет работать только с обычной установкой Windhawk 1.7", null); return; }
 
-            Title("Моды Windhawk");
-            foreach (var m in wh.Mods)
+            Title("Моды dev.txt");
+            foreach (var m in wh.Ours)
             {
                 var st = new Status();
-                st.Set(Windhawk.LookText(m.Look), m.Look == ModLook.Ours ? Status.Kind.Ok : m.Look == ModLook.Newer ? Status.Kind.Warn : Status.Kind.None);
-                Row(m.Name, m.Title, st.Root);
+                st.Set(Windhawk.LookText(m), m.Look == OurLook.Current ? Status.Kind.Ok : m.Look == OurLook.Newer ? Status.Kind.Warn : Status.Kind.None);
+                Row(m.Hint, "Мод «" + m.Name + "»", st.Root);
+            }
+            if (wh.OriginalsOn.Count > 0)
+            {
+                var st = new Status();
+                st.Set(wh.OriginalsOn.Count == 1 ? "выключится" : "выключатся", Status.Kind.Warn);
+                Row("Ещё включены: " + string.Join(", ", wh.OriginalsOn.ToArray()), "Их заменяют моды dev.txt, а вместе с ними Проводник падает", st.Root);
             }
 
-            Title("Оформление dev.txt");
-            bool any = wh.Mods.Exists(delegate(ModState m) { return m.Installed && !m.UserScoped; });
+            Title("Установка");
+            const string Caption = "Проводник перезапустится — открытые окна папок закроются; Windows спросит разрешение";
+            string install = wh.AnyInstalled ? "Обновить моды dev.txt" : "Установить моды dev.txt";
             var buttons = new StackPanel { Orientation = Orientation.Horizontal };
-            if (wh.Backup)
+            Action<string, Color?, Action> add = delegate(string text, Color? accent, Action click)
             {
-                var back = new Btn();
-                back.Set(whBusy == "restore" ? "Возвращаю…" : "Вернуть как было", null, whBusy == null, delegate { WindhawkAct("restore"); });
-                buttons.Children.Add(back.Root);
-            }
-            if (wh.CanApply)
+                var b = new Btn();
+                b.Set(text, accent, whBusy == null, click);
+                if (buttons.Children.Count > 0) b.Root.Margin = new Thickness(8, 0, 0, 0);
+                buttons.Children.Add(b.Root);
+            };
+            string label, hint;
+            if (whBusy != null)
             {
-                var go = new Btn();
-                go.Set(whBusy == "apply" ? "Применяю…" : wh.Update ? "Обновить оформление" : "Применить оформление dev.txt", Ui.Accent, whBusy == null, delegate { WindhawkAct("apply"); });
-                if (buttons.Children.Count > 0) go.Root.Margin = new Thickness(8, 0, 0, 0);
-                buttons.Children.Add(go.Root);
+                label = whStage ?? "Подождите…";
+                hint = "Проводник вернётся сам, когда всё закончится";
             }
-            string label = !any ? "Ставить оформление некуда" : wh.Update ? "Есть новая версия оформления dev.txt" : wh.CanApply ? "Панель задач, «Пуск» и центр уведомлений в стиле dev.txt" : "Оформление dev.txt применено";
-            string hint = !any ? "Установите в Windhawk хотя бы один из модов выше — core.txt увидит его сам"
-                : buttons.Children.Count > 0 ? "Windows спросит разрешение администратора. Перезапуск не нужен" : null;
+            else if (whConfirm != null)
+            {
+                string act = whConfirm;
+                label = act == "restore" ? "Вернуть как было сейчас?" : wh.AnyInstalled ? "Обновить моды dev.txt сейчас?" : "Установить моды dev.txt сейчас?";
+                hint = Caption;
+                add("Отмена", null, delegate { whConfirm = null; Render(); });
+                add(act == "restore" ? "Да, вернуть" : wh.AnyInstalled ? "Да, обновить" : "Да, установить", Ui.Accent, delegate { WindhawkAct(act); });
+            }
+            else
+            {
+                if (wh.Backup) add("Вернуть как было", null, delegate { whConfirm = "restore"; whNote = null; Render(); });
+                if (wh.CanInstall) add(install, Ui.Accent, delegate { whConfirm = "install"; whNote = null; Render(); });
+                Predicate<OurLook> any = delegate(OurLook l) { return wh.Ours.Exists(delegate(OurMod m) { return m.Look == l; }); };
+                label = !wh.AnyInstalled ? "Моды dev.txt ещё не установлены"
+                    : any(OurLook.Newer) ? "Есть обновление модов dev.txt"
+                    : any(OurLook.Disabled) ? "Мод dev.txt выключен — установка включит его"
+                    : any(OurLook.Missing) ? "Моды dev.txt установлены не все"
+                    : wh.OriginalsOn.Count > 0 ? "Оригинальные моды снова включены"
+                    : "Моды dev.txt установлены";
+                hint = buttons.Children.Count > 0 ? Caption : null;
+                if (wh.Legacy && !wh.AnyInstalled) hint = "«Вернуть как было» вернёт оформление, которое было до core.txt 0.10. " + Caption;
+            }
             var row = Row(label, hint, buttons.Children.Count > 0 ? buttons : null);
             Action<string, Status.Kind> note = delegate(string text, Status.Kind kind)
             {
@@ -713,8 +760,8 @@ namespace DevTxt.Core
                 s.Set(text, kind);
                 row.Text.Children.Add(s.Root);
             };
-            if (whNote != null) note(whNote, whOk ? Status.Kind.Ok : Status.Kind.Bad);
-            if (wh.UiOpen) note("Открыто окно Windhawk: «Сохранить» там перезапишет оформление", Status.Kind.Warn);
+            if (whNote != null && whBusy == null) note(whNote, whOk ? Status.Kind.Ok : Status.Kind.Bad);
+            if (wh.UiOpen) note("Открыто окно Windhawk — закройте его перед установкой", Status.Kind.Warn);
         }
 
         // Раздел одного приложения: то, что оно само прислало хабу

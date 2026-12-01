@@ -1,0 +1,46 @@
+// ==WindhawkModSettings==
+/*
+- volumeChangeStep: 10
+  $name: Volume change step
+  $description: >-
+    Allows to configure the volume change that will occur with each notch of
+    mouse wheel movement.
+- ctrlClickToMute: true
+  $name: Ctrl + Click to mute
+  $description: >-
+    When enabled, Ctrl+clicking on a taskbar button will toggle the mute state
+    of the application.
+- middleClickToMute: false
+  $name: Middle Click to mute
+  $description: >-
+    When enabled, middle-clicking (clicking the mouse wheel) on a taskbar
+    button will toggle the mute state of the application.
+- ctrlScrollVolumeChange: false
+  $name: Ctrl + Scroll to change volume
+  $description: >-
+    When enabled, scrolling with the mouse wheel or the touchpad will only
+    change the volume when the Ctrl key is held down.
+- touchpadScroll: false
+  $name: Touchpad scrolling
+  $description: >-
+    Change the volume with two-finger scrolling on a precision touchpad, for
+    touchpads whose scrolling doesn't work over the taskbar. Moving two fingers
+    up raises the volume.
+- terseFormat: false
+  $name: Terse format
+  $description: >-
+    When enabled, the tooltip shows a compact format with emojis instead of
+    text (e.g., "🔊 64%" instead of "Volume: 64%").
+- tooltipColor: ""
+  $name: Tooltip color
+  $description: >-
+    Custom tooltip background color in #RRGGBB or #AARRGGBB format (e.g.,
+    #FF0000 for red). Leave empty to use the system accent color.
+- noAutomaticMuteToggle: false
+  $name: No automatic mute toggle
+  $description: >-
+    By default, the app is muted once the volume reaches zero, and is unmuted
+    on any change to a non-zero volume. Enabling this option turns off this
+    functionality, such that the app mute status is not changed.
+*/
+// ==/WindhawkModSettings==

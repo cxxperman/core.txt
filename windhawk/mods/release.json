@@ -1,0 +1,30 @@
+{
+  "tag": "windhawk-mods-style-1.1.1-apps-1.0.0",
+  "mods": [
+    {
+      "id": "local@devtxt-style",
+      "version": "1.1.1",
+      "name": "dev.txt — оформление",
+      "include": "explorer.exe|StartMenuExperienceHost.exe|SearchHost.exe|SearchApp.exe|ShellExperienceHost.exe|ShellHost.exe|SndVol.exe|SystemSettings.exe",
+      "exclude": "",
+      "architecture": "x86-64",
+      "source": { "asset": "devtxt-style-1.1.1.wh.cpp", "sha256": "dd581833b67c58f78fb5b104fd37643c1e814534ccaf6a6c89abfdded8b0e095", "size": 2571022 },
+      "dll": {
+        "64": { "asset": "devtxt-style-1.1.1-x64.dll", "sha256": "c4bb5ca2f9cb9899ca1154136258387ec6c39f5dd5ecc40582f1450ed425677a", "size": 6581760 }
+      }
+    },
+    {
+      "id": "local@devtxt-apps",
+      "version": "1.0.0",
+      "name": "dev.txt — программы",
+      "include": "*",
+      "exclude": "conhost.exe|Plex*.exe|backgroundTaskHost.exe|LockApp.exe|SearchHost.exe|ShellExperienceHost.exe|StartMenuExperienceHost.exe|msedgewebview2.exe|windhawk.exe|windhawk-ui.exe|*\\UI\\VSCodium.exe",
+      "architecture": "",
+      "source": { "asset": "devtxt-apps-1.0.0.wh.cpp", "sha256": "1d33b8d9502a72c5b72034f4fb8433b72b624d9bab06e5109f161fa5086b5a63", "size": 144793 },
+      "dll": {
+        "32": { "asset": "devtxt-apps-1.0.0-x86.dll", "sha256": "8b169a2f90dde456bd8bcae428e504117feed1c64e789b839efc67825db2f440", "size": 207360 },
+        "64": { "asset": "devtxt-apps-1.0.0-x64.dll", "sha256": "63619096b37eccde33da8f037fbb5466ac78e4dca4ce8f91899aec9742d15f99", "size": 210944 }
+      }
+    }
+  ]
+}

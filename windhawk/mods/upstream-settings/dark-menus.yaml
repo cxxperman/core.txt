@@ -1,0 +1,23 @@
+// ==WindhawkModSettings==
+/*
+- AppMode: ForceDark
+  $name: When do you want context menus in dark mode?
+  $description: Set to "Only when Windows is in dark mode" if you switch between light and dark mode a lot or are using a tool like Auto Dark Mode.
+  $options:
+  - ForceDark: Always
+  - AllowDark: Only when Windows is in dark mode
+
+  $name:de-DE: Wann soll der Dunkle Modus aktiviert sein?
+  $description:de-DE: Setzen sie auf "Systemeinstellung verwenden" wenn sie oft zwischen den Dunklen und Hellen Modus wechseln oder ein Program wie Auto Dark Mode verwenden.
+  $options:de-DE:
+  - ForceDark: Immer
+  - AllowDark: Systemeinstellung verwenden
+
+- TranslucentFlyoutsFix: false
+  $name: TranslucentFlyouts fix
+  $description: Fixes the menu border color when using TranslucentFlyouts.
+
+  $description:de-DE: Behebt Menü Farben wenn sie TranslucentFlyouts verwenden. 
+
+*/
+// ==/WindhawkModSettings==

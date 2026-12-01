@@ -1,0 +1,39 @@
+// ==WindhawkModSettings==
+/*
+- calculateFolderSizes: disabled
+  $name: Show folder sizes
+  $description: >-
+    The recommended option to enable folder sizes is via "Everything"
+    integration. Refer to the mod description for the steps of installing and
+    configuring "Everything".
+
+    An alternative option is to calculate folder sizes manually. This can be
+    slow, and there's an option to enable it only while holding the Shift key.
+    In this case, folder sizes will only be shown if the Shift key is held when
+    the list is loaded or refreshed. For example, select a folder, hold Shift
+    and press Enter to navigate to it. Another example: hold Shift and click
+    refresh, back or forward.
+  $options:
+  - disabled: Disabled
+  - everything: Enabled via "Everything" integration
+  - always: Enabled, calculated manually (can be slow)
+  - withShiftKey: Enabled, calculated manually while holding the Shift key
+- sortSizesMixFolders: true
+  $name: Mix files and folders when sorting by size
+  $description: >-
+    By default, folders are kept separately from files when sorting
+- disableKbOnlySizes: "1"
+  $name: File size units
+  $description: >-
+    Older Windows versions always show sizes in KBs, newer Windows 11 versions
+    use MB/GB for large files
+  $options:
+  - 0: Windows default
+  - 1: MB/GB for large files
+  - alwaysKb: Always KB
+- useIecTerms: false
+  $name: Use IEC terms
+  $description: >-
+    Use the International Electronic Commission terms, such as KiB instead of KB
+*/
+// ==/WindhawkModSettings==

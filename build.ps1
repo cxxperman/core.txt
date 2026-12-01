@@ -36,6 +36,8 @@ try {
     $a += "/resource:$tmp\catalog.json,Core.catalog.json"
     # Темы Windhawk — внутри exe: повышенный запуск берёт их только из себя, а не из файла, который мог подменить кто угодно
     foreach ($t in Get-ChildItem "$here\windhawk\themes\*.json") { Copy-Item $t.FullName $tmp; $a += "/resource:$tmp\$($t.Name),Core.windhawk.$($t.Name)" }
+    # И манифест релиза модов dev.txt: имена файлов и их SHA-256 повышенный запуск сверяет только с ним
+    Copy-Item "$here\windhawk\mods\release.json" $tmp; $a += "/resource:$tmp\release.json,Core.windhawk.release.json"
     if (Test-Path "$here\assets\core.ico") { Copy-Item "$here\assets\core.ico" $tmp; $a += "/win32icon:$tmp\core.ico" }
     $a += (Get-ChildItem "$tmp\*.cs" | ForEach-Object { $_.FullName })
 

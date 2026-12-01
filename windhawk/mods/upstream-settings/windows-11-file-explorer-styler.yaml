@@ -1,0 +1,62 @@
+// ==WindhawkModSettings==
+/*
+- backgroundTranslucentEffect: ""
+  $name: Translucent background effect
+  $description: >-
+    The translucent effect to use for the File Explorer background. For
+    additional translucent effects, check out the Translucent Windows mod.
+  $options:
+  - "": Default for the selected theme
+  - default: Windows default
+  - acrylicblur: Blur (AccentBlurBehind)
+  - acrylic: Acrylic
+  - mica: Mica
+  - micaAlt: Mica Alt
+  - none: None
+- backgroundTranslucentEffectRegion: ""
+  $name: Translucent background effect region
+  $description: >-
+    The region where the translucent background effect is applied.
+  $options:
+  - "": Entire window
+  - explorerFrame: File Explorer frame only
+- styleConstants: [""]
+  $name: Style constants
+  $description: >-
+    Some themes support style constants for customization, such as colors. Refer
+    to the theme page for available constants. For technical details, refer to
+    the mod description.
+- controlStyles:
+  - - target: ""
+      $name: Target
+    - styles: [""]
+      $name: Styles
+  $name: Control styles
+- themeResourceVariables: [""]
+  $name: Resource variables
+  $description: >-
+    Use "Key=Value" to override an existing resource with a new value.
+
+    Use "Key@Dark=Value" or "Key@Light=Value" to define theme-aware resources
+    that can be referenced with {ThemeResource Key} in styles.
+
+    The ":=" syntax can be used to set a XAML value. For details, refer to the
+    mod description.
+- explorerFrameContainerHeight: 0
+  $name: Explorer frame container height
+  $description: >-
+    The height of the explorer frame container which includes the tabs, the
+    address bar, and the command bar, set to zero to use the default height.
+- xamlDiagnosticsHandling: alert
+  $name: XAML diagnostics consumer handling
+  $description: >-
+    How to handle other programs (e.g. ExplorerBlurMica) that try to use XAML
+    diagnostics. There can only be one consumer at a time. Block will prevent
+    other programs from using it, which might break them. Allow will let them
+    use it, which might break this mod.
+  $options:
+  - alert: Alert (prompt before blocking)
+  - block: Block other consumers
+  - allow: Allow other consumers
+*/
+// ==/WindhawkModSettings==

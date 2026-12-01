@@ -325,7 +325,7 @@ namespace DevTxt.Core
             else if (key2 == "games") shell.Title("Игры", "Что делают приложения, пока впереди игра или другое окно на весь экран");
             else if (key2 == "keys") shell.Title("Клавиши", "Горячие клавиши всех приложений dev.txt и что с чем совпало");
             else if (key2 == "replace") shell.Title("Замены Windows", "Что из Windows заменяют приложения dev.txt. Выключите — и Windows вернётся как была");
-            else if (key2 == "windows") shell.Title("Оформление Windows", "Панель задач, «Пуск» и центр уведомлений в стиле dev.txt — через Windhawk");
+            else if (key2 == "windows") shell.Title("Оформление Windows", "Панель задач, «Пуск» и меню в стиле dev.txt — через Windhawk");
             else if (key2.StartsWith("app:"))
             {
                 Card c = Find(key2.Substring(4));

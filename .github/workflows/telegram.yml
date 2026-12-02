@@ -1,0 +1,11 @@
+name: telegram
+on:
+  release:
+    types: [published, edited]
+  workflow_dispatch:
+jobs:
+  post:
+    uses: cxxperman/kit.txt/.github/workflows/telegram.yml@main
+    with:
+      app: core
+    secrets: inherit

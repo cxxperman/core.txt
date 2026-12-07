@@ -74,6 +74,7 @@
       "tagline": "Док для Windows: программы, виджеты и меню приложений",
       "color": "#30D158",
       "kind": "portable",
+      "soon": true,
       "repo": "cxxperman/dock.txt",
       "asset": "Dock.exe",
       "exe": "Dock.exe",

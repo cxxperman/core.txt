@@ -67,7 +67,7 @@ namespace DevTxt.Core
             }
         }
 
-        // Небольшой файл целиком, в память (сборка Vencord для Maska)
+        // Небольшой файл целиком, в память, без сверки — карта блоков: собранный по ней файл всё равно сверяется с SHA-256
         public static byte[] GetBytes(string url)
         {
             using (var rs = Request(url).GetResponse())

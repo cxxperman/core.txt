@@ -43,8 +43,10 @@ namespace DevTxt.Core
         string navSig;
         int page;
         bool checking, quitting, updatingSelf;
+        bool ending;        // Windows завершает сеанс
         string notice;      // последняя ошибка — показывается в строке состояния
         string noticeTip;   // её исходный текст — в подсказке
+        string waitSaid;    // notice — это «Дождитесь…»: строка следует за работой и уходит, когда она кончилась
         readonly HashSet<string> userCommands = new HashSet<string>();   // команды хабу, которые отправил человек, а не сценарий
         readonly DispatcherTimer launchTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };   // ждём, пока открытое приложение появится
 
@@ -102,6 +104,9 @@ namespace DevTxt.Core
                 delegate(string app, string key, object value) { SendCommand(app, "settings.set", Hub.Msg("key", key, "value", value), false); },
                 delegate(string id) { return State.Scenarios.Contains(id); });
             Content = Build();
+            // Настройки не сохранились (диск полон, нет прав) — говорим в нижней строке, а не молчим до перезапуска.
+            // До BuildCards: она уже сохраняет найденные пути, и сбой на старте тоже должен быть виден
+            if (!demo) State.SaveFailed = delegate(Exception e) { Dispatcher.BeginInvoke(new Action(delegate { Say("Не удалось сохранить настройки", e); RenderAll(); })); };
             BuildCards();
             if (startSection != null) settings.Section = startSection;
             if (!demo && page == PApps) RestoreSection();
@@ -121,13 +126,19 @@ namespace DevTxt.Core
             PublishFamily();
             familyTimer.Tick += delegate { CheckFamily(); };
             familyTimer.Start();
-            timer.Tick += delegate { RefreshLocal(); TaskbarGuard.Check(); };   // док пропал, а панель задач спрятана — возвращаем
+            timer.Tick += delegate { RefreshLocal(); TaskbarGuard.Check(); WatchShell(); };   // док пропал, а панель задач спрятана — возвращаем
             timer.Start();
             launchTimer.Tick += delegate { WatchLaunches(); };
+            // Windows завершает сеанс — решает обработчик в Program.cs (он же может попросить подождать) и зовёт SessionEnds.
+            // Проводник остановлен нами — окно не прячется в трей (без Проводника нет и трея) и не закрывается: core.txt
+            // ушёл бы, и Проводник некому было бы вернуть. В разделе «Windows» кнопка, которая его вернёт, а нижняя строка
+            // говорит об этом (Waiting). Во время действия с модами и возврата Проводника после прошлого запуска тоже не
+            // прячется (HideToTray)
             Closing += delegate(object s, System.ComponentModel.CancelEventArgs e)
             {
                 KeepBounds();
-                if (!quitting && State.Tray && State.Onboarded)
+                WatchShell(true);   // Проводник уже вернули другим путём — флаг не должен держать окно
+                if (HideToTray(quitting || ending, settings.WindhawkStage != null || Windhawk.Recovering, Windhawk.ShellStopped, State.Tray, State.Onboarded))
                 {
                     // Окно закрыли — core.txt остаётся в трее и держит хаб. В первый раз говорим об этом
                     e.Cancel = true;
@@ -138,7 +149,18 @@ namespace DevTxt.Core
                     State.Save();
                     return;
                 }
+                // Закрывают совсем, а работа ещё идёт: её фоновый поток умер бы вместе с процессом, не вернув Проводник
+                // или Steam и не доделав установку. Или Проводник остановлен нами и не вернулся. Окно остаётся, нижняя
+                // строка говорит, чего ждём
+                string wait = ending ? null : Waiting();
+                if (wait != null)
+                {
+                    e.Cancel = true;
+                    SayWaiting(wait);
+                    return;
+                }
                 State.Save();
+                State.Flush();   // закрываемся совсем — последний снимок пишем сейчас, а не фоновым потоком
                 familyTimer.Stop();
                 if (tray != null) { tray.Visible = false; tray.Dispose(); }
                 if (server != null) server.Stop();   // связь пропала — приложения сразу показывают свои значки
@@ -147,14 +169,30 @@ namespace DevTxt.Core
             {
                 // Нас только что поставил установщик: показываем третий шаг — что именно сейчас ставится
                 bool gatherNow = State.GatherPending;
-                if (afterInstall && (State.Pending.Count > 0 || gatherNow))
+                List<string> pending = WithoutHeld(State.Pending);
+                if (afterInstall && (pending.Count > 0 || gatherNow))
                 {
-                    welcome.ShowProgress(new List<string>(State.Pending), true, gatherNow);
+                    welcome.ShowProgress(pending, true, gatherNow);
                     ShowPage(PWelcome);
                 }
                 if (gatherNow) { State.GatherPending = false; State.Save(); GatherAll(); }
                 StartPending();
                 if (State.AutoCheck && DateTime.UtcNow - State.Checked > TimeSpan.FromHours(1)) CheckAll();
+            }
+            // state.json испортился, настройки взяты из резервной копии — один раз. После CheckAll: он начинает с того,
+            // что очищает нижнюю строку
+            if (State.Restored)
+            {
+                State.Restored = false;
+                Say("Настройки восстановлены из резервной копии", (string)null);
+                RenderAll();
+            }
+            // state.json не дали прочитать, а резервной копии нет: окно работает с настройками по умолчанию и до перезапуска
+            // их не сохраняет — иначе они затёрли бы настоящие
+            else if (State.Held)
+            {
+                Say("Не удалось прочитать настройки: " + State.HeldText, (string)null);
+                RenderAll();
             }
         }
 
@@ -400,14 +438,125 @@ namespace DevTxt.Core
 
         Card Find(string id) { return Cards.Find(delegate(Card c) { return c.App.Id == id; }); }
 
-        bool AnyBusy { get { return GatherBusy || Cards.Exists(delegate(Card c) { return c.S.Phase != Phase.Idle; }); } }
+        // Чего ждёт выход из core.txt; null — ничего не идёт. Работа идёт в фоновых потоках и умерла бы вместе с процессом,
+        // не доделав своё: windhawk — что делает действие с модами (Проводник остановлен или вот-вот будет; null — действия
+        // нет), gather — перенос в общую папку, phases — что делают карточки (установка, обновление, удаление).
+        // recovering — Проводник, оставленный остановленным прошлым запуском, сейчас возвращается (Windhawk.Recovering).
+        // shellDown — действие кончилось, а Проводник, остановленный нами, так и не вернулся: уйди core.txt, его некому
+        // было бы вернуть
+        internal static string Waiting(string windhawk, bool recovering, bool shellDown, bool gather, IEnumerable<Phase> phases)
+        {
+            if (windhawk != null) return "Дождитесь: " + (windhawk.Length > 0 ? char.ToLowerInvariant(windhawk[0]) + windhawk.Substring(1) : "меняю оформление Windows…");
+            if (recovering) return RecoveringText;
+            if (shellDown) return ShellDownText;
+            if (gather) return "Дождитесь конца переноса в общую папку";
+            bool removing = false;
+            foreach (Phase p in phases)
+            {
+                if (p == Phase.Downloading || p == Phase.Installing) return "Дождитесь конца установки";
+                if (p == Phase.Removing) removing = true;
+            }
+            return removing ? "Дождитесь конца удаления" : null;
+        }
+
+        internal const string ShellDownText = "Проводник ещё не запущен — запустите его в разделе «Оформление Windows»";
+        internal const string RecoveringText = "Дождитесь: возвращаю Проводник после прошлого запуска…";
+
+        // Оболочку спрашиваем, только когда действия нет (и флаг поднят — ShellStillDown): во время действия её состояние
+        // и так понятно
+        string Waiting()
+        {
+            string stage = settings.WindhawkStage;
+            return Waiting(stage, stage == null && Windhawk.Recovering, stage == null && Windhawk.ShellStillDown(), GatherBusy, Cards.ConvertAll(delegate(Card c) { return c.S.Phase; }));
+        }
+
+        // Окно закрыли крестиком — прятать ли его в трей, а не закрывать. leaving — выход или завершение сеанса. Пока
+        // идёт действие с модами или возврат Проводника после прошлого запуска (windhawkBusy — и то и другое) — нет: оно
+        // может кончиться без Проводника, а с ним пропадает и трей, и спрятанное окно было бы не достать; закрытие тогда
+        // говорит «Дождитесь…» (Waiting). Проводник остановлен нами — тоже нет
+        internal static bool HideToTray(bool leaving, bool windhawkBusy, bool shellStopped, bool tray, bool onboarded)
+        {
+            return !leaving && !windhawkBusy && !shellStopped && tray && onboarded;
+        }
+
+        // Возврат Проводника после прошлого запуска шёл при прошлом взгляде таймера. Сначала — true: возврат начинается до
+        // окна и может провалиться раньше первого взгляда (через 3 с) — тогда первый же взгляд увидит «шёл → кончился»
+        // и покажет окно. Отметки не было — флаг не поднят (ShellStillDown == false), и окно зря не показывается
+        bool recoverSeen = true;
+
+        // Проводник, остановленный нами, вернули другим путём (диспетчер задач, Windows): пока действие с модами не идёт,
+        // флаг и отметку убираем сами (по таймеру окна и перед закрытием) — иначе core.txt не закрывался бы и не открывал
+        // папку, а раздел звал бы запустить уже работающий Проводник. Итог «не запустился» в разделе тоже устарел.
+        // И возврат после прошлого запуска кончился — «Дождитесь…» уходит, а не удался — раздел показывает кнопку, и окно
+        // показывается на нём (ShowAfterRecovery). closing — зовёт Closing: внутри него WPF не даёт показать окно, да и
+        // незачем — закрытие само скажет «Проводник ещё не запущен…» и окно не спрячет
+        void WatchShell() { WatchShell(false); }
+
+        void WatchShell(bool closing)
+        {
+            if (DemoMode) return;
+            bool recovering = Windhawk.Recovering, was = recoverSeen;
+            if (recovering != was)
+            {
+                recoverSeen = recovering;
+                RenderAll();
+                if (!closing && ShowAfterRecovery(was, recovering, Windhawk.ShellStillDown())) settings.ShowIfShellDown();
+            }
+            if (settings.WindhawkStage != null || !Windhawk.ShellStopped) return;
+            if (Windhawk.ShellCameBack()) { settings.ShellReturned(); RenderAll(); }
+        }
+
+        // Показать ли окно на разделе «Оформление Windows»: возврат Проводника после прошлого запуска шёл (wasRecovering),
+        // кончился (!recovering), а Проводник так и лежит (shellDown). Трея без Проводника нет, а окно могло быть спрятано
+        // в него или не показано вовсе (запуск в трее) — без кнопки «Запустить Проводник» его было бы не вернуть
+        internal static bool ShowAfterRecovery(bool wasRecovering, bool recovering, bool shellDown)
+        {
+            return wasRecovering && !recovering && shellDown;
+        }
+
+        // Строка про Проводник, сказанная не как «Дождитесь…» (окно папки, OpenHome), устарела: Проводник вернулся или
+        // возврат после прошлого запуска кончился — она уходит сама
+        internal static bool ShellNoticeStale(string notice, bool shellStopped, bool recovering)
+        {
+            return notice == ShellDownText && !shellStopped || notice == RecoveringText && !recovering;
+        }
+
+        bool AnyBusy { get { return Waiting() != null; } }
+
+        // Идёт действие с модами Windhawk (или запуск Проводника кнопкой) — для завершения сеанса (Program.cs)
+        internal bool WindhawkBusy { get { return settings.WindhawkStage != null; } }
+
+        // Windows завершает сеанс, и мы не просим подождать (Program.cs): окно закрывается совсем, без трея и «Дождитесь…»
+        internal void SessionEnds() { ending = true; }
 
         // Ошибка в строке состояния: короткая фраза, а исходный текст — в подсказке
-        void Say(string text, string tip) { notice = text; noticeTip = text == null ? null : tip; }
+        void Say(string text, string tip) { notice = text; noticeTip = text == null ? null : tip; waitSaid = null; }
         void Say(string prefix, Exception e) { Say(prefix == null ? Errors.Short(e) : prefix + ": " + Errors.Lower(Errors.Short(e)), Errors.Detail(e)); }
 
-        void RenderAll()
+        // Выйти сейчас нельзя: говорим, чего ждём
+        void SayWaiting(string wait)
         {
+            Say(wait, (string)null);
+            waitSaid = wait;
+            RenderAll();
+        }
+
+        // Необработанная ошибка в окне (Program.cs): подробности уже в журнале, человеку — коротко, где их искать
+        internal void Failed(Exception e)
+        {
+            try { Say("Что-то пошло не так — подробности в core.log", e != null ? e.Message : null); RenderAll(); }
+            catch { }
+        }
+
+        internal void RenderAll()
+        {
+            // «Дождитесь…» следует за работой: этап сменился — новый текст, работа кончилась — строка уходит сама
+            if (waitSaid != null && notice == waitSaid)
+            {
+                notice = waitSaid = Waiting();
+                noticeTip = null;
+            }
+            if (ShellNoticeStale(notice, Windhawk.ShellStopped, Windhawk.Recovering)) Say(null, (string)null);
             if (shell != null) BuildNav();
             foreach (var c in Cards) c.Render(Install, Open, Find, Connect, Connected);
             if (page == PSettings) settings.Render();
@@ -433,13 +582,24 @@ namespace DevTxt.Core
             Motion.Swap(footer, line + " · версия " + Program.VersionText + " · dev.txt™");
             int missing = Cards.FindAll(Installable).Count;
             if (page == PApps && missing > 1) allBtn.Set("Установить всё", Ui.Accent, true, InstallAll); else allBtn.Hide();
-            footer.Foreground = notice != null ? Ui.Solid(Tokens.Palette.Red) : Ui.Label3;
+            footer.Foreground = notice == null ? Ui.Label3 : notice == waitSaid ? Ui.Label : Ui.Solid(Tokens.Palette.Red);   // «Дождитесь…» — не ошибка
             string tip = notice != null ? noticeTip : null;
             if (!Equals(footer.ToolTip, tip)) footer.ToolTip = tip;
             // Обновление закрывает core.txt — пока что-то ставится или переносится, кнопка ждёт
             if (SelfUpdate.Available) checkBtn.Set("Обновить core.txt до " + SelfUpdate.Latest.Version, Ui.Accent, !updatingSelf && !AnyBusy, UpdateSelf);
             else checkBtn.Set("Проверить обновления", null, !checking, CheckAll);
+            // Первый запуск: нижней строки нет (ShowPage), но «Дождитесь…» человек должен увидеть — показываем её одну,
+            // пока работа идёт
+            if (page == PWelcome && shell != null)
+            {
+                bool say = WelcomeBottom(waitSaid, notice);
+                shell.Bottom.Visibility = say ? Visibility.Visible : Visibility.Collapsed;
+                if (say) checkBtn.Hide();
+            }
         }
+
+        // Нужна ли нижняя строка на первом запуске: только пока в ней «Дождитесь…»
+        internal static bool WelcomeBottom(string waitSaid, string notice) { return waitSaid != null && notice == waitSaid; }
 
         // ───────── Хаб ─────────
         void StartHub()
@@ -586,19 +746,25 @@ namespace DevTxt.Core
             c.CloseFirst = false;
             c.S.Clear();
             c.S.Note = null;
-            c.S.Phase = off ? Phase.Removing : Phase.Installing;
-            RenderAll();
             string err = null;
             bool restarted = false;
-            await Task.Run(delegate
+            // Карточка «занята» только внутри try: что бы ни упало (и в окне тоже), finally её освободит — иначе
+            // core.txt навсегда ждал бы конца работы, которой уже нет («Дождитесь…», выход и обновление закрыты)
+            try
             {
-                List<string> closed = close ? DiscordInstall.CloseDiscord() : null;
-                try { err = off ? DiscordInstall.Uninstall() : DiscordInstall.Install(); }
-                catch (Exception e) { err = Errors.Lower(Errors.Short(e)); }
-                restarted = closed != null && closed.Count > 0;
-                DiscordInstall.StartDiscord(closed);   // закрывали сами — запускаем снова, даже если не вышло
-            });
-            c.S.Phase = Phase.Idle;
+                c.S.Phase = off ? Phase.Removing : Phase.Installing;
+                RenderAll();
+                await Task.Run(delegate
+                {
+                    List<string> closed = close ? DiscordInstall.CloseDiscord() : null;
+                    try { err = off ? DiscordInstall.Uninstall() : DiscordInstall.Install(); }
+                    catch (Exception e) { err = Errors.Lower(Errors.Short(e)); }
+                    restarted = closed != null && closed.Count > 0;
+                    DiscordInstall.StartDiscord(closed);   // закрывали сами — запускаем снова, даже если не вышло
+                });
+            }
+            catch (Exception e) { if (err == null) err = Errors.Lower(Errors.Short(e)); }
+            finally { c.S.Phase = Phase.Idle; }
             AppOps.Refresh(app, c.S);
             string name = app.Name.ToLowerInvariant() + ".txt";
             if (err == DiscordInstall.NeedClose) c.S.Error = "Discord открыт (может быть, только в трее у часов) — нажмите «Закрыть Discord и " + (off ? "отключить" : "подключить") + "»";
@@ -717,6 +883,19 @@ namespace DevTxt.Core
         internal void FinishWelcome(List<string> install, bool installSelf, bool autostart, bool gather)
         {
             if (DemoMode) return;
+            // Установленная копия запускается, только если эта сразу закроется (Quit), — как в GatherAll: иначе копия зря
+            // прождала бы её и вышла, а переезд молча не состоялся бы. Проверка — ещё до настроек: отложенный переезд не
+            // оставляет ни «первый запуск пройден», ни автозапуск из папки, где core.txt ещё нет; кнопка остаётся на виду
+            if (installSelf)
+            {
+                string wait = Waiting();
+                if (wait != null)
+                {
+                    Journal.Write("установка core.txt в общую папку отложена: " + wait);
+                    SayWaiting(wait);
+                    return;
+                }
+            }
             State.Onboarded = true;
             State.Pending = install;
             State.GatherPending = gather && installSelf;   // переносит уже установленная копия, после переезда самого core.txt
@@ -734,7 +913,7 @@ namespace DevTxt.Core
                     State.Save();
                 }
             }
-            welcome.ShowProgress(install, false, gather);
+            welcome.ShowProgress(WithoutHeld(install), false, gather);
             RenderAll();
             if (gather) GatherAll();
             StartPending();
@@ -752,37 +931,62 @@ namespace DevTxt.Core
             return n + (SelfUpdate.IsInstalled || DemoMode ? 0 : 1);
         }
 
+        // Можно ли переносить сам core.txt (он после этого закрывается): карточки ничего не делают, core.txt не
+        // обновляется, действия с модами нет, а Проводник, остановленный нами, не лежит и не возвращается после прошлого
+        // запуска — иначе закрыться ему не дали бы (Waiting), а копия прождала бы его зря
+        internal static bool MayMoveSelf(bool cardsBusy, bool updatingSelf, string windhawkStage, bool recovering, bool shellDown)
+        {
+            return !cardsBusy && !updatingSelf && windhawkStage == null && !recovering && !shellDown;
+        }
+
         // Переносит приложения dev.txt в общий дом, а последним — сам core.txt
         internal async void GatherAll()
         {
             if (DemoMode || GatherBusy) return;   // перенос уже идёт — второй поверх него не начинаем
             Say(null, (string)null);
-            GatherBusy = true;
             bool failed = false;
             var tried = new HashSet<string>();
-            RenderAll();
-            while (true)
+            GatherBusy = true;
+            try
             {
-                Card card = Cards.Find(delegate(Card c) { return c.S.Phase == Phase.Idle && !tried.Contains(c.App.Id) && AppOps.Outside(c.App, c.S); });
-                if (card == null)
-                {
-                    // Что-то ещё ставится или обновляется: ждём — сам core.txt переезжает (и закрывается) последним
-                    if (!Cards.Exists(delegate(Card c) { return c.S.Phase != Phase.Idle; }) && !updatingSelf) break;
-                    await Task.Delay(300);
-                    continue;
-                }
-                tried.Add(card.App.Id);
-                card.S.Phase = Phase.Installing;
                 RenderAll();
-                try { await Task.Run(delegate { AppOps.Gather(card.App, card.S); }); }
-                catch (Exception e) { failed = true; Say(null, e); }
-                card.S.Phase = Phase.Idle;
-                AppOps.Refresh(card.App, card.S);
+                while (true)
+                {
+                    Card card = Cards.Find(delegate(Card c) { return c.S.Phase == Phase.Idle && !tried.Contains(c.App.Id) && AppOps.Outside(c.App, c.S); });
+                    if (card == null)
+                    {
+                        // Что-то ещё ставится, обновляется, идёт действие с модами Windhawk или Проводник не вернулся: ждём —
+                        // сам core.txt переезжает (и закрывается) последним, а закрыться до конца такой работы он не может
+                        if (MayMoveSelf(Cards.Exists(delegate(Card c) { return c.S.Phase != Phase.Idle; }), updatingSelf, settings.WindhawkStage,
+                            Windhawk.Recovering, settings.WindhawkStage == null && Windhawk.ShellStillDown())) break;
+                        await Task.Delay(300);
+                        continue;
+                    }
+                    tried.Add(card.App.Id);
+                    try
+                    {
+                        card.S.Phase = Phase.Installing;
+                        RenderAll();
+                        AppOps.Remember(card.App, await Task.Run(delegate { return AppOps.Gather(card.App, card.S); }));   // State — здесь, в потоке окна
+                    }
+                    catch (Exception e) { failed = true; Say(null, e); }
+                    finally { card.S.Phase = Phase.Idle; }   // карточка не остаётся «занятой», что бы ни упало
+                    AppOps.Refresh(card.App, card.S);
+                }
             }
-            GatherBusy = false;
+            finally { GatherBusy = false; }   // иначе после ошибки core.txt считал бы, что перенос всё идёт, и не закрывался бы
             RenderAll();
             if (!failed && !SelfUpdate.IsInstalled)
             {
+                // Копия запускается, только если эта сразу закроется (Quit): иначе копия зря прождала бы её и вышла, а
+                // переезд молча не состоялся бы. «Собрать» остаётся на виду — нажать его можно снова
+                string wait = Waiting();
+                if (wait != null)
+                {
+                    Journal.Write("перенос core.txt в общую папку отложен: " + wait);
+                    SayWaiting(wait);
+                    return;
+                }
                 try { SelfUpdate.InstallSelf(); Quit(); }
                 catch (Exception e)
                 {
@@ -793,17 +997,37 @@ namespace DevTxt.Core
             }
         }
 
+        // Окно папки — это explorer.exe. Пока идёт действие с модами, Проводник возвращается после прошлого запуска или
+        // остановлен нами и не вернулся, новый explorer.exe стал бы оболочкой посреди записи модов (или помешал бы её
+        // вернуть) — не открываем, а говорим, чего ждать
         internal void OpenHome()
         {
             if (DemoMode) return;
+            string stage = settings.WindhawkStage;
+            string wait = FolderBlocked(stage, stage == null && Windhawk.Recovering, stage == null && Windhawk.ShellStillDown());
+            if (wait != null)
+            {
+                if (stage != null) SayWaiting(wait);   // «Дождитесь…» уйдёт сама, когда действие кончится
+                else { Say(wait, (string)null); RenderAll(); }   // уйдёт сама, когда Проводник вернётся (ShellNoticeStale)
+                return;
+            }
             try { System.IO.Directory.CreateDirectory(AppOps.Home); System.Diagnostics.Process.Start("explorer.exe", "\"" + AppOps.Home + "\""); } catch { }
+        }
+
+        // Можно ли открыть окно папки. windhawk — этап действия с модами (null — действия нет), recovering — Проводник
+        // возвращается после прошлого запуска (Windhawk.Recovering), shellDown — Проводник остановлен нами и ещё не
+        // вернулся (ShellStillDown). null — можно; иначе — что сказать в нижней строке: то же, что и при выходе, только
+        // установки окну папки не мешают
+        internal static string FolderBlocked(string windhawk, bool recovering, bool shellDown)
+        {
+            return Waiting(windhawk, recovering, shellDown, false, new Phase[0]);
         }
 
         // Ставит то, что выбрали на первом запуске
         void StartPending()
         {
             if (State.Pending.Count == 0) return;
-            var ids = new List<string>(State.Pending);
+            List<string> ids = WithoutHeld(State.Pending);
             State.Pending.Clear();
             State.Save();
             foreach (string id in ids)
@@ -811,6 +1035,24 @@ namespace DevTxt.Core
                 Card c = Find(id);
                 if (c != null && c.App.HasExe && !c.S.Installed) Install(c);
             }
+        }
+
+        // Закрытое на доработку (soon) и ещё не стоящее не ставится ни откуда; уже стоящее обновлять можно. null — ставить
+        // можно; иначе — что сказать в строке карточки и третьего шага первого запуска
+        internal static string HeldBack(AppEntry app, AppStatus s) { return app.Soon && !s.Installed ? "В разработке — пока не ставится" : null; }
+
+        // Что из выбранного на первом запуске ставить. Закрытое на доработку выпадает: каталог мог пометить его soon уже
+        // после выбора, и тогда его строка на третьем шаге навсегда «ждала бы очереди». held — закрыто ли приложение
+        internal static List<string> WithoutHeld(IEnumerable<string> ids, Predicate<string> held)
+        {
+            var list = new List<string>();
+            foreach (string id in ids) if (!held(id)) list.Add(id);
+            return list;
+        }
+
+        List<string> WithoutHeld(IEnumerable<string> ids)
+        {
+            return WithoutHeld(ids, delegate(string id) { Card c = Find(id); return c != null && HeldBack(c.App, c.S) != null; });
         }
 
         // ───────── Трей ─────────
@@ -880,11 +1122,21 @@ namespace DevTxt.Core
             RefreshLocal();
         }
 
+        // Выход (из меню значка, после обновления или переезда). Пока идёт работа, которую нельзя оборвать, или Проводник
+        // остановлен нами и не вернулся, — не выходим, а показываем окно и говорим, чего ждём
         void Quit()
         {
+            WatchShell();
+            string wait = DemoMode ? null : Waiting();
+            if (wait != null)
+            {
+                ShowWindow();
+                SayWaiting(wait);
+                return;
+            }
             quitting = true;
             KeepBounds();
-            if (!DemoMode) State.Save();
+            if (!DemoMode) { State.Save(); State.Flush(); }   // выходим — последний снимок пишем сейчас
             Close();
             Application.Current.Shutdown();
         }
@@ -970,37 +1222,58 @@ namespace DevTxt.Core
 
         async void UpdateSelf()
         {
-            if (updatingSelf || DemoMode || !SelfUpdate.Available || AnyBusy) return;
-            updatingSelf = true;
-            Say(null, (string)null);
-            RenderAll();
+            if (updatingSelf || DemoMode || !SelfUpdate.Available) return;
+            string wait = Waiting();
+            if (wait != null) { SayWaiting(wait); return; }
+            Release r = SelfUpdate.Latest;
+            string later = null;   // пока скачивалось, началась работа, которую нельзя оборвать
+            // «Обновляю» — только внутри try, вместе с первой отрисовкой: что бы ни упало, finally опустит флаг — иначе
+            // кнопка обновления навсегда ждала бы конца обновления, которого нет
             try
             {
-                Release r = SelfUpdate.Latest;
+                updatingSelf = true;
+                Say(null, (string)null);
+                RenderAll();
+                Journal.Write("обновление core.txt " + Program.VersionText + " → " + r.Version + ": скачиваю");
                 string file = await Task.Run(delegate { return Releases.Download(r, null); });
-                SelfUpdate.Apply(file);
-                Quit();   // новая версия уже запущена и ждёт, пока эта закроется
-                return;
+                // Пока скачивалось, могли начать установку или действие с модами: новую версию тогда не запускаем —
+                // эта не смогла бы закрыться, а та не дождалась бы её
+                later = Waiting();
+                if (later != null) Journal.Write("обновление core.txt отложено: " + later);
+                else
+                {
+                    SelfUpdate.Apply(file);
+                    Journal.Write("обновление core.txt до " + r.Version + ": новая версия запущена, эта закрывается");
+                    Quit();   // новая версия уже запущена и ждёт, пока эта закроется
+                }
             }
-            catch (Exception e) { Say("Не удалось обновить core.txt", e); }
-            updatingSelf = false;
-            RenderAll();
+            catch (Exception e) { Journal.Write("обновление core.txt не удалось: " + e); Say("Не удалось обновить core.txt", e); }
+            finally { updatingSelf = false; }
+            if (quitting) return;
+            if (later != null) SayWaiting(later); else RenderAll();
         }
 
         async void Install(Card c)
         {
             if (c.S.Phase != Phase.Idle || DemoMode) return;
+            // Закрытое на доработку не ставится ни откуда: ни из «Замен Windows», ни из выбранного на первом запуске
+            // (State.Pending мог запомнить его до того, как каталог пометил его soon). Не молча: строка карточки и третьего
+            // шага говорит почему — иначе шаг так и ждал бы его в очереди. Уже стоит — обновлять можно
+            string held = HeldBack(c.App, c.S);
+            if (held != null) { c.S.Error = held; c.S.ErrorDetail = null; RenderAll(); return; }
             var app = c.App;
             bool close = c.CloseFirst;   // на кнопке было «Закрыть Steam и …»
             c.CloseFirst = false;
             c.S.Clear();
             c.S.Note = null;
             c.S.Progress = 0; c.S.Done = 0; c.S.Total = 0;
+            // Карточка «занята» с этой строки — дальше всё внутри try, в том числе первая отрисовка: что бы ни упало,
+            // карточка освободится, а не будет вечно «ставиться» (и держать выход и обновление core.txt)
             c.S.Phase = Phase.Downloading;
-            RenderAll();
             if (app.IsBundle) { InstallBundle(c, close); return; }
             try
             {
+                RenderAll();
                 if (c.S.Latest == null)
                 {
                     Release found = await Task.Run(delegate { return Releases.Latest(app); });
@@ -1012,10 +1285,10 @@ namespace DevTxt.Core
                 string file = await Task.Run(delegate { return Releases.Download(r, app.Id, progress); });
                 c.S.Phase = Phase.Installing;
                 RenderAll();
-                await Task.Run(delegate { AppOps.Install(app, c.S, file); });
+                AppOps.Remember(app, await Task.Run(delegate { return AppOps.Install(app, c.S, file); }));   // State — здесь, в потоке окна
             }
             catch (Exception e) { c.S.Fail(e); }
-            c.S.Phase = Phase.Idle;
+            finally { c.S.Phase = Phase.Idle; }
             AppOps.Refresh(app, c.S);
             InstalledApps.Sync(app, c.S);
             RenderAll();
@@ -1034,6 +1307,7 @@ namespace DevTxt.Core
             Probe after = null;
             try
             {
+                RenderAll();   // первая отрисовка «занятой» карточки — тоже здесь, см. Install
                 if (c.S.Latest == null)
                 {
                     Release found = await Task.Run(delegate { return Releases.Latest(app); });
@@ -1126,9 +1400,9 @@ namespace DevTxt.Core
             c.CloseFirst = false;
             c.S.Clear();
             c.S.Note = null;
+            // Карточка «занята» с этой строки — дальше всё внутри try, в том числе первая отрисовка (см. Install)
             c.S.Phase = Phase.Removing;
             if (app.IsBundle && close) c.S.Note = "Закрывается Steam…";
-            RenderAll();
             if (app.IsBundle)
             {
                 // Набор: Steam закрываем по кнопке «Закрыть Steam и удалить», настройки Millennium возвращаем и запускаем Steam снова
@@ -1137,6 +1411,7 @@ namespace DevTxt.Core
                 Action closed = delegate { Dispatcher.BeginInvoke(new Action(delegate { c.S.Note = null; RenderAll(); })); };
                 try
                 {
+                    RenderAll();
                     await Task.Run(delegate
                     {
                         try { restarted = Steam.Around(close, closed, delegate { AppOps.Uninstall(app, c.S, withData); }); }
@@ -1144,16 +1419,22 @@ namespace DevTxt.Core
                     });
                 }
                 catch (Exception e) { c.S.Fail(e is SteamOpen ? new Exception("Steam запущен — нажмите «Закрыть Steam и удалить»") : e); }
-                c.S.Phase = Phase.Idle;
+                finally { c.S.Phase = Phase.Idle; }
                 if (after != null) AppOps.Apply(app, c.S, after);
                 c.S.Note = c.S.Error == null ? (restarted ? "Удалено — Steam запущен снова" : "Удалено") : null;
                 InstalledApps.Sync(app, c.S);
                 RenderAll();
                 return;
             }
-            try { await Task.Run(delegate { AppOps.Uninstall(app, c.S, withData); }); }
+            // State — здесь, в потоке окна: удаление идёт в фоне и только говорит, забыть ли путь
+            try
+            {
+                RenderAll();
+                if (await Task.Run(delegate { return AppOps.Uninstall(app, c.S, withData); })) AppOps.Forget(app);
+            }
+            catch (DataLeft e) { AppOps.Forget(app); c.S.Fail(e); }
             catch (Exception e) { c.S.Fail(e); }
-            c.S.Phase = Phase.Idle;
+            finally { c.S.Phase = Phase.Idle; }
             AppOps.Refresh(app, c.S);
             InstalledApps.Sync(app, c.S);
             RenderAll();
@@ -1225,12 +1506,13 @@ namespace DevTxt.Core
             if (demoStep == "1") welcome.SetStep(1);
             if (demoStep == "2")
             {
-                welcome.ShowProgress(new List<string> { "kapsula", "aura", "dock" }, true, true);
+                // Третье — metla.txt, а не dock.txt: dock закрыт на доработку, и установщик его не предлагает
+                welcome.ShowProgress(new List<string> { "kapsula", "aura", "metla" }, true, true);
                 foreach (var c in Cards)
                 {
                     if (c.App.Id == "kapsula") { c.S.Path = "demo"; c.S.Version = new Version(0, 8, 0); }
                     if (c.App.Id == "aura") { c.S.Path = null; c.S.Phase = Phase.Downloading; c.S.Progress = 0.62; c.S.Total = 151L * 1024 * 1024; c.S.Done = (long)(c.S.Total * 0.62); }
-                    if (c.App.Id == "dock") { c.S.Path = null; }
+                    if (c.App.Id == "metla") { c.S.Path = null; }
                 }
             }
             else if (demoStep != null) foreach (var c in Cards) if (c.App.Id == "aura" || c.App.Id == "dock") { c.S.Path = null; c.S.Running = false; }

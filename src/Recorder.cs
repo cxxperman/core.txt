@@ -401,16 +401,17 @@ namespace DevTxt.Core
         {
             sc.Ms = 6000;
             sc.Pointer.Visible = false;   // нажимать нечего: установка идёт сама
-            Card kapsula = Find("kapsula"), aura = Find("aura"), dock = Find("dock");
-            foreach (Card c in new[] { kapsula, aura, dock }) { c.S.Path = null; c.S.Version = null; c.S.Running = false; c.S.Latest = null; }
-            welcome.ShowProgress(new List<string> { "kapsula", "aura", "dock" }, true, false);
+            // Третье — metla.txt, как в демо установщика: dock.txt закрыт на доработку, и установщик его не ставит
+            Card kapsula = Find("kapsula"), aura = Find("aura"), metla = Find("metla");
+            foreach (Card c in new[] { kapsula, aura, metla }) { c.S.Path = null; c.S.Version = null; c.S.Running = false; c.S.Latest = null; }
+            welcome.ShowProgress(new List<string> { "kapsula", "aura", "metla" }, true, false);
             ShowPage(PWelcome);
             sc.Step = delegate(long t)
             {
                 bool changed = false;
                 RecDownload(kapsula, t, 300, 1700, 2100, 9L * 1024 * 1024 + 400 * 1024, delegate { kapsula.S.Path = "demo"; kapsula.S.Version = new Version(0, 7, 6); }, ref changed);
                 RecDownload(aura, t, 2100, 3700, 4100, 151L * 1024 * 1024, delegate { aura.S.Path = "demo"; aura.S.Version = new Version(0, 26, 2); }, ref changed);
-                RecDownload(dock, t, 4100, 4700, 5000, 2L * 1024 * 1024 + 700 * 1024, delegate { dock.S.Path = "demo"; dock.S.Version = new Version(0, 1, 2); }, ref changed);
+                RecDownload(metla, t, 4100, 4700, 5000, 260L * 1024, delegate { metla.S.Path = "demo"; metla.S.Version = new Version(0, 6, 0); }, ref changed);
                 if (changed) RenderAll();
             };
             return sc;

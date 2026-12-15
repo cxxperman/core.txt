@@ -467,7 +467,11 @@ namespace DevTxt.Core
             sb.Append("theme=").Append(m.Theme).Append("\r\n");
             if (m.Before != null) sb.Append("before=").Append(m.Before).Append("\r\n");
             foreach (string d in m.Disabled) sb.Append("disabled=").Append(d).Append("\r\n");
-            File.WriteAllText(Path.Combine(dir, MemoryFile), sb.ToString(), new UTF8Encoding(false));
+            // Через временный файл: обрезанная запись (пропало питание посреди обновления) осталась бы «запомненным» навсегда —
+            // ReadMemory видит файл и больше не запоминает, а удаление набора не вернуло бы прежнюю тему и плагины.
+            // Папка наша, .bak не нужен
+            string f = Path.Combine(dir, MemoryFile);
+            Files.WriteAtomic(f, new UTF8Encoding(false).GetBytes(sb.ToString()), f + ".core-tmp", null, true);
         }
 
         // Текст файла: строго UTF-8; метку BOM снимаем — Millennium пишет без неё
@@ -479,13 +483,12 @@ namespace DevTxt.Core
             return bom ? text.Substring(1) : text;
         }
 
-        // Через временный файл рядом: оборвись запись на середине — прежний файл цел
+        // Через временный файл рядом: оборвись запись на середине — прежний файл цел. Временный — с нашим именем, чтобы
+        // не спутать с файлами Millennium; .bak рядом не нужен — у набора свой резерв «как было» (Backup). Замену не
+        // дали — переписываем поверх
         static void WriteAtomic(string path, string text)
         {
-            string tmp = path + ".core-tmp";
-            File.WriteAllBytes(tmp, new UTF8Encoding(false).GetBytes(text));
-            try { File.Replace(tmp, path, null); }
-            catch { File.Copy(tmp, path, true); Releases.TryDelete(tmp); }
+            Files.WriteAtomic(path, new UTF8Encoding(false).GetBytes(text), path + ".core-tmp", null, true);
         }
 
         static JsonDoc Open(string text, out JsonDoc.Node themes, out JsonDoc.Node plugins, out JsonDoc.Node active, out JsonDoc.Node enabled)
@@ -551,8 +554,10 @@ namespace DevTxt.Core
             WriteMemory(memoryDir, mem);
 
             if (result == text && !bom) return disabled;   // всё уже так — файл не переписываем
+            // Резерв — один раз, обновления его не трогают. Поэтому через временный файл: оборванная копия осталась бы
+            // «резервом» навсегда
             string backup = Backup(steam, id);
-            if (!File.Exists(backup)) File.Copy(path, backup);   // резерв — один раз, обновления его не трогают
+            if (!File.Exists(backup)) Files.WriteAtomic(backup, File.ReadAllBytes(path), backup + ".core-tmp", null, false);
             WriteAtomic(path, result);
             return disabled;
         }

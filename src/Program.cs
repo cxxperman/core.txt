@@ -10,7 +10,7 @@
 //                       replace, windows, app:<приложение>; --scroll N — прокрутить её (для снимков)
 //   --menu              вместе с --demo --shot: нарисовать меню значка в трее вместо окна
 //   --tray              запуститься без окна, только значок в трее и хаб
-//   --windhawk install папка | --windhawk restore   (запускает сам core.txt с повышением) поставить или обновить моды
+//   --windhawk install папка ключ | --windhawk restore ключ   (запускает сам core.txt с повышением) поставить или обновить моды
 //                       dev.txt в Windhawk из проверенных файлов в папке или вернуть как было; без окна, итог — кодом выхода
 //   --selftest          проверить разбор каталога, ответа GitHub и замену файла; код выхода 0 — всё в порядке.
 //                       Настоящие настройки core.txt (%APPDATA%\dev.txt\core) не трогает: работает во временной папке
@@ -34,6 +34,16 @@ namespace DevTxt.Core
 {
     static class Program
     {
+        static volatile bool sessionEnding;   // Windows завершает сеанс: Проводник при выходе не запускаем
+
+        // Просить ли Windows подождать с завершением сеанса: идёт действие с модами, возврат Проводника после прошлого
+        // запуска ждёт помощника, который, может быть, как раз пишет моды (helperWait — Windhawk.RecoveringHelper), или
+        // Проводник, остановленный нами, так и не вернулся (shellDown — Windhawk.ShellStillDown). Последнее — потому что
+        // WPF закрывает core.txt сразу на WM_QUERYENDSESSION: отменят выход потом (передумали, другая программа попросила
+        // подождать) — не останется ни Проводника, ни core.txt, который его вернёт. Выйти это не мешает: Windows всё
+        // равно предлагает «Всё равно выйти», а после входа поднимет Проводник сама
+        internal static bool EndingRefused(bool windhawkBusy, bool helperWait, bool shellDown) { return windhawkBusy || helperWait || shellDown; }
+
         public static string VersionText
         {
             get { Version v = typeof(Program).Assembly.GetName().Version; return v.Major + "." + v.Minor + "." + v.Build; }
@@ -43,8 +53,8 @@ namespace DevTxt.Core
         static int Main(string[] args)
         {
             ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072;   // TLS 1.2: без него GitHub не отвечает
-            // Повышенный запуск для Windhawk: «--windhawk restore» или «--windhawk install папка» и ничего больше — иначе выходим,
-            // а не открываем окно с правами администратора
+            // Повышенный запуск для Windhawk: «--windhawk restore ключ» или «--windhawk install папка ключ» и ничего больше —
+            // иначе выходим, а не открываем окно с правами администратора
             if (Array.IndexOf(args, "--windhawk") >= 0) return Windhawk.Elevated(args);
             bool demo = Array.IndexOf(args, "--demo") >= 0;
             string shot = null;
@@ -110,6 +120,40 @@ namespace DevTxt.Core
                 return 0;
             }
 
+            // Настоящий core.txt (обычный запуск и --tray), а не демо и не снимки: журнал и страховка Проводника
+            bool live = !demo && shot == null && motion == null;
+            if (live)
+            {
+                bool tray = Array.IndexOf(args, "--tray") >= 0;
+                Journal.Write("core.txt " + VersionText + " запущен" + (tray ? " в трее" : "") + (Array.IndexOf(args, "--after-update") >= 0 ? " после обновления" : ""));
+                // Прошлый запуск остановил Проводник ради модов Windhawk и не вернул его (закрыли силой, пропало питание).
+                // Здесь мы уже единственный core.txt в сеансе (мьютекс), так что отметка точно не от идущего действия.
+                // В фоне: окно не ждёт ни помощника прошлого запуска, ни оболочки
+                Windhawk.RecoverShell();
+                // Ошибка вне окна (в фоновом потоке) роняет процесс: пишем её и, если Проводник остановлен нами, запускаем его.
+                // Помощнику, которому уже сказали «пиши», даём дописать (до CrashHelperMs): Проводник поверх недописанных
+                // модов хуже, чем на несколько секунд позже
+                AppDomain.CurrentDomain.UnhandledException += delegate(object s, UnhandledExceptionEventArgs e)
+                {
+                    Journal.Write("необработанная ошибка" + (e.IsTerminating ? ", core.txt закрывается: " : ": ") + e.ExceptionObject);
+                    if (e.IsTerminating) Windhawk.ShellBack("core.txt падает", Windhawk.CrashHelperMs);
+                };
+                // Ошибка в забытой задаче процесс не роняет, но её стоит видеть в журнале
+                TaskScheduler.UnobservedTaskException += delegate(object s, UnobservedTaskExceptionEventArgs e)
+                {
+                    Journal.Write("ошибка в фоновой задаче: " + e.Exception);
+                    e.SetObserved();
+                };
+                // Процесс завершается, а Проводник ещё остановлен нами (окно не закрывается, пока идёт действие с модами, —
+                // это последняя страховка). При завершении сеанса не нужно: после входа Windows поднимет его сама,
+                // а отметку уберёт следующий запуск. Обработчикам выхода .NET даёт пару секунд — помощника ждём секунду
+                AppDomain.CurrentDomain.ProcessExit += delegate { if (!sessionEnding) Windhawk.ShellBack("core.txt закрывается", Windhawk.ExitHelperMs); };
+                // Настройки пишет фоновый поток, а процесс его не ждёт: последний снимок — сейчас. После Проводника
+                // (обработчики идут в порядке подписки): он важнее. При падении — тоже, ProcessExit тогда не бывает
+                AppDomain.CurrentDomain.ProcessExit += delegate { State.Flush(); };
+                AppDomain.CurrentDomain.UnhandledException += delegate(object s, UnhandledExceptionEventArgs e) { if (e.IsTerminating) State.Flush(); };
+            }
+
             var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
             Ui.Styles(app.Resources);   // тёмные подсказки и тонкие полосы прокрутки, как во всех приложениях dev.txt
             UiContext();
@@ -131,11 +175,46 @@ namespace DevTxt.Core
                 return code;
             }
 
+            if (live)
+            {
+                // core.txt весь день держит хаб, значок и сценарии: ошибка в окне не должна его ронять (и оставлять без
+                // Проводника) — пишем её в журнал и говорим в нижней строке, где подробности. Одна и та же ошибка подряд —
+                // полностью один раз, дальше только счёт (Journal.Repeats)
+                var repeats = new Journal.Repeats(delegate { return DateTime.Now; });
+                app.DispatcherUnhandledException += delegate(object s, DispatcherUnhandledExceptionEventArgs e)
+                {
+                    e.Handled = true;
+                    string line = repeats.Next(e.Exception);
+                    if (line != null) Journal.Write("ошибка в окне" + line);
+                    w.Failed(e.Exception);
+                };
+                // Windows завершает сеанс. Идёт действие с модами, помощник прошлого запуска, может быть, ещё пишет, или
+                // Проводник, остановленный нами, не вернулся — просим подождать (e.Cancel, EndingRefused): иначе сеанс
+                // закончится посреди записи модов или core.txt уйдёт, не вернув Проводник. Иначе — выходим, и тогда окно не
+                // прячется в трей, а Проводник при выходе не запускается (это решение одно, здесь)
+                app.SessionEnding += delegate(object s, SessionEndingCancelEventArgs e)
+                {
+                    if (EndingRefused(w.WindhawkBusy, Windhawk.RecoveringHelper, Windhawk.ShellStillDown()))
+                    {
+                        e.Cancel = true;
+                        Journal.Write("Windows завершает сеанс — попросил подождать: идёт действие с модами Windhawk, помощник прошлого запуска ещё работает или Проводник, остановленный ради модов, не вернулся");
+                        return;
+                    }
+                    sessionEnding = true;
+                    w.SessionEnds();
+                    State.Flush();   // сеанс может кончиться раньше, чем закроется окно; само закрытие допишет остальное
+                    Journal.Write("Windows завершает сеанс");
+                };
+            }
+
             var show = new EventWaitHandle(false, EventResetMode.AutoReset, "devtxt_core_show");
             new Thread(delegate() { while (true) { show.WaitOne(); w.Dispatcher.BeginInvoke(new Action(w.ShowWindow)); } }) { IsBackground = true }.Start();
             w.Closed += delegate { app.Shutdown(); };   // окно закрыли совсем, а не спрятали в трей
             if (Array.IndexOf(args, "--tray") < 0) w.Show();   // --tray — запуск вместе с Windows: тихо, без окна
             app.Run();
+            // Последний снимок настроек — на диск, пока мьютекс ещё наш: копия после обновления или переезда, которая
+            // его ждёт, прочитает state.json сразу после нас
+            State.Flush();
             GC.KeepAlive(mutex);
             return 0;
         }
@@ -156,7 +235,7 @@ namespace DevTxt.Core
         static int failed;
         static void Check(bool ok, string what) { if (!ok) { failed++; Console.Error.WriteLine("FAIL  " + what); } }
 
-        // Проверки пишут State (пути, найденные версии): State.Save() в установке, переносе и удалении. Всё это — только
+        // Проверки пишут State (пути, найденные версии, настройки) и сохраняют его: State.Save(). Всё это — только
         // во временную папку. Раньше проверка писала в настоящий state.json, и работающий core.txt после перезапуска
         // открылся бы как в первый раз.
         public static int Run()
@@ -165,7 +244,7 @@ namespace DevTxt.Core
             string temp = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "core.txt-state-" + System.Diagnostics.Process.GetCurrentProcess().Id);
             State.DirOverride = temp;
             try { Checks(); }
-            finally { State.DirOverride = null; }
+            finally { State.Flush(); State.DirOverride = null; }   // недописанное — тоже во временную папку, до её удаления
             // Настоящий файл мог поменять только работающий core.txt — но не эта проверка (её следы — пути «selftest-…»)
             string after = ReadText(real);
             Check(after == before || after == null || after.IndexOf("selftest-", StringComparison.Ordinal) < 0, "the self-test leaves the real state.json of core.txt alone");
@@ -178,6 +257,9 @@ namespace DevTxt.Core
         {
             try { return System.IO.File.Exists(path) ? System.IO.File.ReadAllText(path) : null; } catch { return null; }
         }
+
+        // Сохранить и дописать сейчас: State.Save пишет в фоне, а проверке нужен файл на диске сразу
+        static void SaveNow() { State.Save(); State.Flush(); }
 
         // Продолжение после await — в каком потоке оно случилось
         static async void AfterAwait(Action<int> done)
@@ -214,12 +296,33 @@ namespace DevTxt.Core
                 foreach (string f in files) System.IO.File.WriteAllText(System.IO.Path.Combine(dir, f), text);
             };
             Func<bool> discordAsWas = delegate { return read(System.IO.Path.Combine(res, "app.asar")) == "discord" && !System.IO.File.Exists(System.IO.Path.Combine(res, "_app.asar")); };
+            // Ответ GitHub о релизе devbuild для этих байтов: размер, SHA-256 и адрес каждого файла; noDigest — файл без суммы.
+            // Суммы считаются здесь, а не DiscordInstall: проверка не должна сверять код сам с собой
+            Func<Func<string, byte[]>, string, string> devbuild = delegate(Func<string, byte[]> bytes, string noDigest)
+            {
+                var assets = new System.Collections.Generic.List<string>();
+                using (var sha = System.Security.Cryptography.SHA256.Create())
+                    foreach (string f in files)
+                    {
+                        byte[] b = bytes(f);
+                        string hex = BitConverter.ToString(sha.ComputeHash(b)).Replace("-", "").ToLowerInvariant();
+                        assets.Add("{\"name\":\"" + f + "\",\"size\":" + b.Length + (f == noDigest ? "" : ",\"digest\":\"sha256:" + hex + "\"")
+                            + ",\"browser_download_url\":\"https://github.com/" + DiscordInstall.Repo + "/releases/download/devbuild/" + f + "\"}");
+                    }
+                return "{\"tag_name\":\"devbuild\",\"assets\":[" + string.Join(",", assets.ToArray()) + "]}";
+            };
+            Func<string, byte[]> fromBuild = delegate(string f) { return System.IO.File.ReadAllBytes(System.IO.Path.Combine(build, f)); };
+            // Релиз, каким его видит подключение в проверках: release.json рядом с файлами сборки
+            Action<string> publish = delegate(string noDigest) { System.IO.File.WriteAllText(System.IO.Path.Combine(build, "release.json"), devbuild(fromBuild, noDigest)); };
             var entry = new AppEntry { Id = "maska", Name = "Maska", Kind = "integration", Marker = "x", Connector = "discord" };
+            int retryPause = DiscordInstall.RetryPauseMs;
+            DiscordInstall.RetryPauseMs = 0;   // повторы подключения — без пауз
             try
             {
                 System.IO.Directory.CreateDirectory(res); System.IO.Directory.CreateDirectory(older);
                 string ourBuild = "// \"Maska\" build" + new string(' ', 120);
                 fill(build, ourBuild);
+                publish(null);
                 System.IO.File.WriteAllText(System.IO.Path.Combine(res, "app.asar"), "discord");
                 Environment.SetEnvironmentVariable(DiscordInstall.TestRoaming, roam);
                 Environment.SetEnvironmentVariable(DiscordInstall.TestLocal, loc);
@@ -231,6 +334,83 @@ namespace DevTxt.Core
                 string b1 = System.IO.Path.Combine(tmp, "b1"), b2 = System.IO.Path.Combine(tmp, "b2"), b3 = System.IO.Path.Combine(tmp, "b3");
                 fill(b1, "x \"Maska\" y"); fill(b2, "x \"Kapsula\" y"); fill(b3, "x Maska Kapsula y");
                 Check(DiscordInstall.OurBuild(b1) && DiscordInstall.OurBuild(b2) && !DiscordInstall.OurBuild(b3) && !DiscordInstall.OurBuild(System.IO.Path.Combine(tmp, "none")), "discord: our build is told by \"Maska\" or \"Kapsula\" in quotes");
+
+                // 0) Сборка сверяется с релизом devbuild: размер и SHA-256 каждого из четырёх файлов, адрес — из этого релиза
+                string answer = devbuild(fromBuild, null);
+                var want = DiscordInstall.Expected(answer);
+                Check(want != null && want.Count == 4 && want["renderer.js"].Size == fromBuild("renderer.js").Length && want["renderer.js"].Sha.Length == 64
+                    && want["patcher.js"].Url == "https://github.com/" + DiscordInstall.Repo + "/releases/download/devbuild/patcher.js", "discord: the devbuild release gives size and SHA-256 of all four files");
+                Check(DiscordInstall.Matches(fromBuild("renderer.js"), want["renderer.js"]) && !DiscordInstall.Matches(System.Text.Encoding.UTF8.GetBytes(ourBuild + " "), want["renderer.js"])
+                    && !DiscordInstall.Matches(System.Text.Encoding.UTF8.GetBytes(ourBuild.Replace("Maska", "Mask4")), want["renderer.js"]) && !DiscordInstall.Matches(null, want["renderer.js"]), "discord: bytes match the release only with the same size and SHA-256");
+                Check(DiscordInstall.Expected(devbuild(fromBuild, "renderer.css")) == null, "discord: a file without a digest — no build");
+                Check(DiscordInstall.Expected(answer.Replace("/" + DiscordInstall.Repo + "/releases/download/devbuild/patcher.js", "/someone/else/releases/download/devbuild/patcher.js")) == null
+                    && DiscordInstall.Expected(answer.Replace("\"name\":\"preload.js\"", "\"name\":\"other.js\"")) == null, "discord: a file from elsewhere or a missing file — no build");
+                Check(DiscordInstall.Expected("not json") == null && DiscordInstall.Expected("[1,2]") == null && DiscordInstall.Expected(null) == null, "discord: a broken answer — no build");
+                // CI перевыложил сборку, пока качали (после первого файла на сервере уже другая версия): релиз спрошен ещё
+                // раз, и сборка скачана заново — целиком из новой версии
+                Func<string, byte[]> v1 = delegate(string f) { return System.Text.Encoding.UTF8.GetBytes("// \"Maska\" v1 " + f + new string(' ', 120)); };
+                Func<string, byte[]> v2 = delegate(string f) { return System.Text.Encoding.UTF8.GetBytes("// \"Maska\" v2 " + f + new string(' ', 120)); };
+                var fetched = new System.Collections.Generic.Dictionary<string, byte[]>();
+                int asked = 0, got = 0;
+                bool moved = false;
+                string said = DiscordInstall.Fetch(delegate { asked++; return devbuild(moved ? v2 : v1, null); },
+                    delegate(Release r) { got++; byte[] b = (moved ? v2 : v1)(r.Name); moved = true; return b; }, fetched);
+                Check(said == null && asked == 4 && got == 6 && fetched.Count == 4
+                    && Array.TrueForAll(files, delegate(string f) { return System.Text.Encoding.UTF8.GetString(fetched[f]).Contains(" v2 "); }), "discord: a build re-uploaded while downloading is fetched again, all of it from the new version");
+                // CI выкладывает всё время — после последней попытки «сборка обновляется», и ничего не скачано
+                int calls = 0;
+                said = DiscordInstall.Fetch(delegate { calls++; return devbuild(calls % 2 == 1 ? v1 : v2, null); },
+                    delegate(Release r) { return (calls % 2 == 1 ? v1 : v2)(r.Name); }, fetched);
+                Check(said == DiscordInstall.Updating && calls == 2 * DiscordInstall.Rounds && fetched.Count == 0, "discord: a build re-uploaded all the time is refused after the last try as being updated, got " + said);
+                // Файл не скачался (связь, диск), а релиз тот же — отказ без повторов, и сказано почему, а не «скачалась с ошибкой»
+                calls = 0;
+                said = DiscordInstall.Fetch(delegate { calls++; return devbuild(v1, null); },
+                    delegate(Release r) { if (r.Name == "renderer.js") throw new Exception("Файл скачался не целиком"); return v1(r.Name); }, fetched);
+                Check(said == "не удалось скачать сборку (файл скачался не целиком)" && calls == 2 && fetched.Count == 0, "discord: a broken download of an unchanged release is refused at once with its reason, got " + said);
+                calls = 0;
+                said = DiscordInstall.Fetch(delegate { calls++; return devbuild(v1, null); },
+                    delegate(Release r) { if (r.Name == "preload.js") throw new Exception(DiscordInstall.DownloadOffline); return v1(r.Name); }, fetched);
+                Check(said == "не удалось скачать сборку (нет связи с GitHub — проверьте интернет)" && calls == 2 && fetched.Count == 0, "discord: a file cut off from GitHub while the API answers — «no connection», not «broken build», got " + said);
+                said = DiscordInstall.Fetch(delegate { return devbuild(v1, null); }, delegate(Release r) { throw new WebException("timed out"); }, fetched);
+                Check(said == "не удалось скачать сборку (нет связи с GitHub — проверьте интернет)" && fetched.Count == 0, "discord: a download timeout says «no connection», got " + said);
+                // Байты пришли и не сошлись с тем же релизом — вот это «сборка скачалась с ошибкой»; несовпавшая сумма у
+                // настоящей загрузки — тоже исключение, но о байтах, а не о связи
+                calls = 0;
+                said = DiscordInstall.Fetch(delegate { calls++; return devbuild(v1, null); }, delegate(Release r) { return r.Name == "renderer.css" ? v2(r.Name) : v1(r.Name); }, fetched);
+                Check(said == DiscordInstall.BadBuild && calls == 2 && fetched.Count == 0, "discord: bytes that do not match an unchanged release — a broken build, at once");
+                calls = 0;
+                said = DiscordInstall.Fetch(delegate { calls++; return devbuild(v1, null); },
+                    delegate(Release r) { if (r.Name == "patcher.js") throw new Exception("Контрольная сумма файла не совпала с релизом"); return v1(r.Name); }, fetched);
+                Check(said == DiscordInstall.BadBuild && calls == 2 && fetched.Count == 0, "discord: a checksum refused by the download is a broken build, not a lost connection");
+                // CI перевыкладывает: в релизе пока нет файла — пауза и заново, а не отказ с первого ответа
+                Func<string> partial = delegate { return devbuild(v1, null).Replace("\"name\":\"renderer.js\"", "\"name\":\"renderer.js.uploading\""); };
+                calls = 0;
+                said = DiscordInstall.Fetch(delegate { calls++; return calls <= 2 ? partial() : devbuild(v1, null); }, delegate(Release r) { return v1(r.Name); }, fetched);
+                Check(said == null && calls == 4 && fetched.Count == 4, "discord: a release missing a file while CI uploads is asked again until the file is there, got " + said);
+                // …файл пропал из релиза, пока качали — тоже пауза и заново
+                calls = 0;
+                said = DiscordInstall.Fetch(delegate { calls++; return calls == 2 ? partial() : devbuild(v1, null); }, delegate(Release r) { return v1(r.Name); }, fetched);
+                Check(said == null && calls == 4 && fetched.Count == 4, "discord: a file gone from the release while downloading — asked again, got " + said);
+                // …перед новым вопросом — пауза (у настоящего core.txt несколько секунд, CI успевает дозалить)
+                int pause = DiscordInstall.RetryPauseMs;
+                DiscordInstall.RetryPauseMs = 100;
+                var watch = System.Diagnostics.Stopwatch.StartNew();
+                calls = 0;
+                said = DiscordInstall.Fetch(delegate { calls++; return calls <= 2 ? partial() : devbuild(v1, null); }, delegate(Release r) { return v1(r.Name); }, fetched);
+                watch.Stop();
+                DiscordInstall.RetryPauseMs = pause;
+                Check(said == null && watch.ElapsedMilliseconds >= 150, "discord: a missing file is waited for, not asked again at once (" + watch.ElapsedMilliseconds + " ms)");
+                Check(DiscordInstall.Rounds >= 4 && DiscordInstall.Rounds <= 5, "discord: four or five tries in all");
+                // …так и не доложил за все попытки — «сборка сейчас обновляется», а не «скачалась с ошибкой»
+                calls = 0;
+                said = DiscordInstall.Fetch(delegate { calls++; return partial(); }, delegate(Release r) { return v1(r.Name); }, fetched);
+                Check(said == DiscordInstall.Updating && said == "сборка сейчас обновляется — попробуйте через минуту" && calls == DiscordInstall.Rounds && fetched.Count == 0, "discord: a release that stays incomplete says the build is being updated, got " + said);
+                // Нет связи или лимит GitHub — так и сказано, GitHub с заглавной
+                calls = 0;
+                said = DiscordInstall.Fetch(delegate { if (++calls > 1) throw new WebException("offline"); return devbuild(v1, null); }, delegate(Release r) { return v1(r.Name); }, fetched);
+                Check(said == "не удалось скачать сборку (нет связи с GitHub — проверьте интернет)" && fetched.Count == 0, "discord: no connection on the second look — nothing is kept, got " + said);
+                said = DiscordInstall.Fetch(delegate { throw new GitHubLimit(DateTime.UtcNow); }, delegate(Release r) { return v1(r.Name); }, fetched);
+                Check(said != null && said.StartsWith("не удалось скачать сборку (GitHub временно"), "discord: the GitHub limit keeps its capital letter, got " + said);
 
                 // 1) Vencord не было: core.txt встраивает сам — исходный app.asar → _app.asar, на его месте заглушка
                 Check(DiscordInstall.Install() == null, "discord: connect without Vencord");
@@ -289,6 +469,15 @@ namespace DevTxt.Core
                     Check(DiscordInstall.Install() == DiscordInstall.NeedClose, "discord: a busy Discord asks to be closed");
                 Check(!System.IO.Directory.Exists(System.IO.Path.Combine(roam, "Vencord")) && discordAsWas(), "discord: after a failed attempt nothing is left");
 
+                // 4а) Сборка не сошлась с релизом — в dist ничего не попало, Discord не тронут: файл с другим SHA-256 того же
+                //     размера, файл без суммы в релизе
+                System.IO.File.WriteAllText(System.IO.Path.Combine(build, "renderer.js"), ourBuild.Replace("Maska", "Mask4"));
+                Check(DiscordInstall.Install() == DiscordInstall.BadBuild && !System.IO.Directory.Exists(System.IO.Path.Combine(roam, "Vencord")) && discordAsWas(), "discord: a build file with another SHA-256 is refused, nothing is touched");
+                System.IO.File.WriteAllText(System.IO.Path.Combine(build, "renderer.js"), ourBuild);
+                publish("preload.js");
+                Check(DiscordInstall.Install() == DiscordInstall.Updating && !System.IO.Directory.Exists(System.IO.Path.Combine(roam, "Vencord")) && discordAsWas(), "discord: a build file without a digest in the release is refused (CI is still uploading it), nothing is touched");
+                publish(null);
+
                 // 5) BetterDiscord — отказ, ничего не меняется; Discord не найден — тоже
                 System.IO.Directory.CreateDirectory(System.IO.Path.Combine(roam, "BetterDiscord"));
                 Check(DiscordInstall.Install() == "у вас стоит BetterDiscord — вместе с Vencord он не уживается", "discord: refuses next to BetterDiscord");
@@ -300,6 +489,7 @@ namespace DevTxt.Core
             }
             finally
             {
+                DiscordInstall.RetryPauseMs = retryPause;
                 Environment.SetEnvironmentVariable(DiscordInstall.TestRoaming, null);
                 Environment.SetEnvironmentVariable(DiscordInstall.TestLocal, null);
                 Environment.SetEnvironmentVariable(DiscordInstall.TestBuild, null);
@@ -380,6 +570,54 @@ namespace DevTxt.Core
             Check(Windhawk.Elevated(new string[] { "--windhawk", "bogus" }) == Windhawk.BadArgs && Windhawk.Elevated(new string[] { "--windhawk", "install" }) == Windhawk.BadArgs
                 && Windhawk.Elevated(new string[] { "--windhawk", "restore", "x" }) == Windhawk.BadArgs && Windhawk.Elevated(new string[] { "--windhawk", "install", "relative" }) == Windhawk.BadArgs
                 && Windhawk.Elevated(new string[] { "x", "--windhawk", "restore" }) == Windhawk.BadArgs && Windhawk.Run("bogus", null) == Windhawk.BadArgs, "windhawk: an unknown action does nothing");
+            // Помощник принимает только ключ действия от core.txt: Guid ровно как core.txt его пишет, и только когда события
+            // с этим ключом уже есть (их создаёт core.txt). Прежние «--windhawk restore» и «install папка» — отказ
+            {
+                string key = Guid.NewGuid().ToString("N");
+                Check(Windhawk.Key(key) == key && Windhawk.Key(key.ToUpperInvariant()) == null && Windhawk.Key(new Guid(key).ToString("D")) == null && Windhawk.Key("{" + key + "}") == null
+                    && Windhawk.Key(key + " ") == null && Windhawk.Key("") == null && Windhawk.Key(null) == null, "windhawk: the action key is exactly 32 lower-case hex digits");
+                Check(Windhawk.Elevated(new string[] { "--windhawk", "restore" }) == Windhawk.BadArgs && Windhawk.Elevated(new string[] { "--windhawk", "install", System.IO.Path.GetTempPath() }) == Windhawk.BadArgs
+                    && Windhawk.Elevated(new string[] { "--windhawk", "restore", key.ToUpperInvariant() }) == Windhawk.BadArgs && Windhawk.Elevated(new string[] { "--windhawk", "restore", key, "x" }) == Windhawk.BadArgs,
+                    "windhawk: the helper refuses the old arguments and a key in another form");
+                Check(Windhawk.Elevated(new string[] { "--windhawk", "restore", key }) == Windhawk.BadArgs && Windhawk.Elevated(new string[] { "--windhawk", "install", System.IO.Path.GetTempPath(), key }) == Windhawk.BadArgs,
+                    "windhawk: a well-formed key without core.txt's handshake events — refused before anything is read");
+                // Настоящее рукопожатие в одном процессе: core.txt создаёт события, помощник открывает их по ключу
+                int keepWaitMs = Windhawk.ExplorerWaitMs;
+                var made = new System.Collections.Generic.List<EventWaitHandle>();
+                try
+                {
+                    Windhawk.ExplorerWaitMs = 2000;
+                    Func<string, EventWaitHandle[]> core = delegate(string k)
+                    {
+                        var e = new EventWaitHandle[] { Windhawk.Signal(k, "ready", true), Windhawk.Signal(k, "go", true), Windhawk.Signal(k, "cancel", true) };
+                        made.AddRange(e);
+                        return e;
+                    };
+                    var ev = core(key);
+                    bool taken = false;
+                    try { made.Add(Windhawk.Signal(key, "ready", true)); } catch { taken = true; }
+                    Check(taken, "windhawk: core.txt refuses a handshake name that already exists");
+                    ev[1].Set();
+                    using (var hs = Windhawk.Handshake.Open(key))
+                        Check(hs != null && hs.Ready() && ev[0].WaitOne(0), "windhawk: the helper says ready and hears go");
+                    string key2 = Guid.NewGuid().ToString("N");
+                    var ev2 = core(key2);
+                    ev2[1].Set(); ev2[2].Set();
+                    using (var hs = Windhawk.Handshake.Open(key2))
+                        Check(hs != null && !hs.Ready(), "windhawk: cancel wins over go");
+                    string key3 = Guid.NewGuid().ToString("N");
+                    core(key3);
+                    Windhawk.ExplorerWaitMs = 50;
+                    var quiet = System.Diagnostics.Stopwatch.StartNew();
+                    using (var hs = Windhawk.Handshake.Open(key3))
+                        Check(hs != null && !hs.Ready() && quiet.ElapsedMilliseconds >= 40, "windhawk: no answer from core.txt — the helper gives up (nothing is written)");
+                }
+                finally
+                {
+                    Windhawk.ExplorerWaitMs = keepWaitMs;
+                    foreach (var e in made) e.Close();
+                }
+            }
 
             Func<System.Collections.Generic.List<Windhawk.RegVal>, System.Collections.Generic.List<Windhawk.RegVal>, bool> sameRaw = delegate(System.Collections.Generic.List<Windhawk.RegVal> a, System.Collections.Generic.List<Windhawk.RegVal> b)
             {
@@ -453,9 +691,16 @@ namespace DevTxt.Core
             Func<System.Collections.Generic.List<string>, string, int> lastOf = delegate(System.Collections.Generic.List<string> tr, string id) { return tr.FindLastIndex(delegate(string s) { return s.EndsWith(" " + id) || s.Contains(" " + id + " "); }); };
 
             var keepFetch = Windhawk.Fetch; var keepStop = Windhawk.StopExplorer; var keepElevate = Windhawk.Elevate; var keepStart = Windhawk.StartExplorer; var keepUp = Windhawk.ExplorerRunning;
+            var keepShellUp = Windhawk.ShellUp; var keepLaunched = Windhawk.LaunchedAlive;
+            int keepWait = Windhawk.ExplorerWaitMs, keepQuiet = Windhawk.ExplorerQuietMs, keepPoll = Windhawk.ExplorerPollMs;
+            int keepReady = Windhawk.ReadyMs, keepHelper = Windhawk.HelperMs, keepCancel = Windhawk.CancelMs, keepRise = Windhawk.ShellRiseMs, keepLogin = Windhawk.ShellLoginMs, keepShellPoll = Windhawk.ShellPollMs;
+            int keepGiveUp = Windhawk.ShellGiveUpMs;
+            var fakeRelease = new ManualResetEvent(false);   // отпускает подменного помощника, который молчит или завис
             System.IO.FileStream busy = null;
             try
             {
+                // Помощник не ждёт ухода Проводника: подменный ExplorerRunning отвечает сразу (ожидание проверяется отдельно)
+                Windhawk.ExplorerWaitMs = 0; Windhawk.ExplorerQuietMs = 0;
                 Windhawk.InstallOverride = inst;
                 Windhawk.DataOverride = data;
                 Windhawk.RegOverride = regPath;
@@ -538,23 +783,31 @@ namespace DevTxt.Core
                 setEngine("explorer.exe|SndVol.exe", "*");
                 string engineBefore = dump(engPath);
 
-                // Отказы без единой записи: Проводник работает, файл подменён или пропал, манифест испорчен
-                explorerUp = true;
-                Check(Windhawk.Install(dl) == Windhawk.ExplorerUp && Windhawk.Restore() == Windhawk.NoBackup, "windhawk: with Explorer running nothing is installed");
-                explorerUp = false;
+                // Отказы без единой записи — ещё до «готов» (ready не зовётся, Проводник никто не тронет): файл подменён
+                // или пропал, манифест испорчен, возвращать нечего
+                int readyAsked = 0;
+                Func<bool> goNow = delegate { readyAsked++; return true; };
                 string x86 = System.IO.Path.Combine(dl, "devtxt-apps-1.0.0-x86.dll");
                 byte[] good = System.IO.File.ReadAllBytes(x86), forged = (byte[])good.Clone();
                 forged[10] ^= 1;
                 System.IO.File.WriteAllBytes(x86, forged);
-                Check(Windhawk.Install(dl) == Windhawk.BadFile, "windhawk: a file with another SHA-256 is refused");
+                Check(Windhawk.Install(dl, goNow) == Windhawk.BadFile, "windhawk: a file with another SHA-256 is refused");
                 System.IO.File.Delete(x86);
-                Check(Windhawk.Install(dl) == Windhawk.BadFile, "windhawk: a missing file is refused");
+                Check(Windhawk.Install(dl, goNow) == Windhawk.BadFile, "windhawk: a missing file is refused");
                 System.IO.File.WriteAllBytes(x86, good);
                 string manifest = Windhawk.ManifestOverride;
                 Windhawk.ManifestOverride = "{}";
-                Check(Windhawk.Install(dl) == Windhawk.BadManifest, "windhawk: a broken manifest is refused");
+                Check(Windhawk.Install(dl, goNow) == Windhawk.BadManifest, "windhawk: a broken manifest is refused");
                 Windhawk.ManifestOverride = manifest;
-                Check(dump(modsPath) == before && files() == filesBefore && !System.IO.File.Exists(Windhawk.BackupFile) && !System.IO.Directory.Exists(data), "windhawk: a refused install changes nothing at all");
+                Check(Windhawk.Restore(goNow) == Windhawk.NoBackup, "windhawk: nothing to restore — refused");
+                Check(readyAsked == 0 && dump(modsPath) == before && files() == filesBefore && !System.IO.File.Exists(Windhawk.BackupFile) && !System.IO.Directory.Exists(data), "windhawk: a refused install changes nothing at all and never says ready (Explorer is left alone)");
+                // Всё проверено и сказано «готов», а core.txt ответил «отмена» (Проводник не остановился) или после «пиши»
+                // Проводник снова на месте (страховка): ни одной записи — разве что пустая запертая папка резерва
+                Check(Windhawk.Install(dl, delegate { readyAsked++; return false; }) == Windhawk.ExplorerUp && readyAsked == 1, "windhawk: ready, then cancel — nothing is installed");
+                explorerUp = true;
+                Check(Windhawk.Install(dl) == Windhawk.ExplorerUp, "windhawk: go, but Explorer is up again — nothing is installed");
+                explorerUp = false;
+                Check(dump(modsPath) == before && files() == filesBefore && !System.IO.File.Exists(Windhawk.BackupFile) && System.IO.Directory.GetFileSystemEntries(Windhawk.DataDir).Length == 0, "windhawk: ready without a go changes nothing");
 
                 // Установка с нуля
                 Windhawk.Trace = new System.Collections.Generic.List<string>();
@@ -610,7 +863,8 @@ namespace DevTxt.Core
                 // Повторная установка той же версии: ни одной записи
                 string afterInstall = dump(modsPath), filesAfter = files();
                 Windhawk.Trace = new System.Collections.Generic.List<string>();
-                Check(Windhawk.Install(dl) == Windhawk.Done && Windhawk.Trace.Count == 0 && dump(modsPath) == afterInstall && files() == filesAfter && System.IO.File.ReadAllText(Windhawk.BackupFile) == backupText, "windhawk: installing the same version again changes nothing");
+                readyAsked = 0;
+                Check(Windhawk.Install(dl, goNow) == Windhawk.Done && readyAsked == 0 && Windhawk.Trace.Count == 0 && dump(modsPath) == afterInstall && files() == filesAfter && System.IO.File.ReadAllText(Windhawk.BackupFile) == backupText, "windhawk: installing the same version again changes nothing and never says ready (Explorer is left alone)");
                 Windhawk.Trace = null;
 
                 // Человек поменял своё: тему (её часть вернётся), свою часть и громкость (останутся), настройку «программ»
@@ -653,9 +907,11 @@ namespace DevTxt.Core
                 Windhawk.Trace = null;
 
                 // Вернуть как было: при работающем Проводнике — нет; потом всё байт в байт, наши файлы убраны
+                string modsNow = dump(modsPath);
                 explorerUp = true;
                 Check(Windhawk.Restore() == Windhawk.ExplorerUp && System.IO.File.Exists(Windhawk.BackupFile), "windhawk: no restore with Explorer running");
                 explorerUp = false;
+                Check(Windhawk.Restore(delegate { return false; }) == Windhawk.ExplorerUp && System.IO.File.Exists(Windhawk.BackupFile) && dump(modsPath) == modsNow, "windhawk: restore cancelled after ready changes nothing");
                 Check(Windhawk.Restore() == Windhawk.Done, "windhawk: restore");
                 Check(dump(modsPath) == before, "windhawk: restore brings the registry back byte for byte");
                 Check(files() == filesBefore, "windhawk: restore removes our dll and sources, other files stay");
@@ -703,30 +959,477 @@ namespace DevTxt.Core
                 Check(hkcu.OpenSubKey(modsPath + @"\" + apps) == null && !System.IO.File.Exists(sourcePath(apps)) && appsNow != null && !System.IO.File.Exists(dllPath("64", appsNow)) && !System.IO.File.Exists(dllPath("32", appsNow)), "windhawk: our mod that was not there before is removed with its files");
                 Check(!disabled(taskbar) && disabled(start) && valueOf(sizes, "Disabled") == null && dump(modsPath + @"\" + smena) == smenaBefore, "windhawk: originals get their Disabled back, smena is untouched");
 
-                // Обычный core.txt: скачать → остановить Проводник → помощник → запустить Проводник, что бы ни случилось
+                // Помощник после «пиши»: Проводник уже остановлен, страховка — его не должно быть ни разу за ExplorerQuietMs
+                {
+                    var clock = System.Diagnostics.Stopwatch.StartNew();
+                    int look = 0;
+                    Windhawk.ExplorerQuietMs = 150; Windhawk.ExplorerPollMs = 10;
+                    Windhawk.ExplorerRunning = delegate { look++; return false; };
+                    bool gone = Windhawk.ExplorerGone();
+                    Check(gone && look >= 2 && clock.ElapsedMilliseconds >= 150 && clock.ElapsedMilliseconds < 3000, "windhawk: after go the helper writes only once Explorer has stayed away for the quiet time");
+                    look = 0;
+                    Windhawk.ExplorerRunning = delegate { look++; return look >= 3; };   // мелькнул на третьем взгляде
+                    Check(!Windhawk.ExplorerGone() && look == 3, "windhawk: Explorer seen even once after go — the helper writes nothing (ExplorerUp)");
+                    Windhawk.ExplorerQuietMs = 0; Windhawk.ExplorerPollMs = keepPoll;
+                    Windhawk.ExplorerRunning = delegate { return explorerUp; };
+                }
+
+                // Обычный core.txt: скачать → запрос Windows → помощник всё проверил и сказал «готов» → остановить Проводник →
+                // «пиши» → итог помощника → запустить Проводник, что бы ни случилось. Отказали, помощник не запустился или
+                // отказал сам до «готов» — Проводник не тронут. Помощник подменный: те же события, а вместо процесса — поток
                 var calls = new System.Collections.Generic.List<string>();
-                int helper = Windhawk.Done;
-                bool stops = true, fetchFails = false, helperThrows = false;
-                Windhawk.Fetch = delegate { calls.Add("fetch"); if (fetchFails) throw new Exception("Не удалось скачать: нет связи с GitHub"); return dl; };
-                Windhawk.StopExplorer = delegate { calls.Add("stop"); return stops; };
-                Windhawk.Elevate = delegate(string a) { calls.Add("elevate " + a); if (helperThrows) throw new Exception("boom"); return helper; };
-                Windhawk.StartExplorer = delegate { calls.Add("start"); };
+                Action<string> heard = delegate(string s) { lock (calls) calls.Add(s); };
+                Func<string> said = delegate { lock (calls) return string.Join(",", calls.ToArray()); };
+                // script: refuse — отказ до «готов» с кодом helper; go — «готов», потом «пиши» → wrote и код helper,
+                // «отмена» → cancelled и ExplorerUp; silent — молчит и не выходит, пока не отпустят; hang — после «пиши»
+                // не выходит, пока не отпустят; slow — то же, но, отпущенный, говорит finished; leave — «готов» и выход
+                // с кодом helper, как только отпустит leaveNow (не дождавшись ни «пиши», ни «отмены»)
+                string script = "go";
+                int helper = Windhawk.Done, notStarted = 0;   // notStarted — помощник не запустился, и это его код
+                bool stops = true, stopThrows = false, fetchFails = false, startFails = false, shellComes = true, leaveWhileStopping = false, markedWhileStopping = false;
+                bool launchedAlive = false;   // запущенный «нами» explorer.exe ещё жив
+                string markText = null;
+                Windhawk.Helper lastHelper = null;
+                var leaveNow = new ManualResetEvent(false);
+                var wroteSeen = new ManualResetEvent(false);   // подменный помощник уже сказал «wrote»
+                Windhawk.ReadyMs = 5000; Windhawk.HelperMs = 5000; Windhawk.CancelMs = 5000; Windhawk.ShellRiseMs = 50; Windhawk.ShellPollMs = 5;
+                Windhawk.LaunchedAlive = delegate { return launchedAlive; };
+                Windhawk.Fetch = delegate { heard("fetch"); if (fetchFails) throw new Exception("Не удалось скачать: нет связи с GitHub"); return dl; };
+                Windhawk.StopExplorer = delegate
+                {
+                    heard("stop");
+                    markedWhileStopping = Windhawk.ShellStopped && System.IO.File.Exists(Windhawk.ShellMarker);
+                    try { markText = System.IO.File.ReadAllText(Windhawk.ShellMarker); } catch { markText = null; }
+                    if (stopThrows) throw new Exception("boom");
+                    if (leaveWhileStopping) Windhawk.Leaving = true;   // выход процесса пришёлся на остановку
+                    return stops;
+                };
+                Windhawk.Elevate = delegate(string a)
+                {
+                    heard("elevate " + a);
+                    if (notStarted != 0) return new Windhawk.Helper { Code = notStarted };
+                    var exited = new ManualResetEvent(false);
+                    int exit = Windhawk.Failed;
+                    var h = new Windhawk.Helper
+                    {
+                        Id = 4242, Exited = exited, ExitCode = delegate { return exit; },
+                        Ready = new EventWaitHandle(false, EventResetMode.ManualReset), Go = new EventWaitHandle(false, EventResetMode.ManualReset), Cancel = new EventWaitHandle(false, EventResetMode.ManualReset)
+                    };
+                    string mode = script;
+                    int code = helper;
+                    EventWaitHandle ready = h.Ready, go = h.Go, cancel = h.Cancel;
+                    new Thread(delegate()
+                    {
+                        try
+                        {
+                            if (mode == "refuse") { exit = code; return; }
+                            if (mode == "silent") { fakeRelease.WaitOne(); return; }
+                            ready.Set();
+                            if (mode == "leave") { leaveNow.WaitOne(5000); exit = code; return; }
+                            if (WaitHandle.WaitAny(new WaitHandle[] { cancel, go }, 10000) != 1) { heard("cancelled"); exit = Windhawk.ExplorerUp; return; }
+                            heard("wrote");
+                            wroteSeen.Set();
+                            if (mode == "hang" || mode == "slow") fakeRelease.WaitOne();
+                            if (mode == "slow") heard("finished");
+                            exit = code;
+                        }
+                        catch { }
+                        finally { try { exited.Set(); } catch { } }
+                    }) { IsBackground = true }.Start();
+                    lastHelper = h;
+                    return h;
+                };
+                Windhawk.StartExplorer = delegate { heard("start"); if (startFails) throw new Exception("explorer.exe не запустился"); };
+                Windhawk.ShellUp = delegate { return shellComes; };
+                Func<bool> unmarked = delegate { return !Windhawk.ShellStopped && !System.IO.File.Exists(Windhawk.ShellMarker); };
+                // Помощник прошлого действия вышел, и его отпустили
+                Func<bool> settled = delegate
+                {
+                    var sw = System.Diagnostics.Stopwatch.StartNew();
+                    while (Windhawk.HelperBusy && sw.ElapsedMilliseconds < 5000) Thread.Sleep(10);
+                    return !Windhawk.HelperBusy;
+                };
+                string installed2 = "fetch,elevate --windhawk install \"" + dl + "\"";
+                Check(Windhawk.ShellMarker.StartsWith(System.IO.Path.GetTempPath(), StringComparison.OrdinalIgnoreCase) && System.IO.Path.GetFileName(Windhawk.ShellMarker) == "explorer-stopped", "windhawk: the checks keep the Explorer marker in a temp folder");
                 var stages = new System.Collections.Generic.List<string>();
-                Check(Windhawk.Run("install", delegate(string s) { stages.Add(s); }) == Windhawk.Done && string.Join(",", calls.ToArray()) == "fetch,stop,elevate --windhawk install \"" + dl + "\",start" && stages.Count == 4, "windhawk: install downloads, stops Explorer, runs the helper, starts Explorer");
+                Check(Windhawk.Run("install", delegate(string s) { stages.Add(s); }) == Windhawk.Done && said() == installed2 + ",stop,wrote,start"
+                    && string.Join("|", stages.ToArray()) == "Скачиваю моды…|Жду разрешения Windows…|Останавливаю Проводник…|Ставлю моды…|Запускаю Проводник…", "windhawk: install downloads, asks Windows, waits for the helper's ready, and only then stops Explorer, says go and starts Explorer");
+                Check(markedWhileStopping && markText != null && markText.Contains(" helper 4242") && unmarked() && !Windhawk.ShellStillDown(), "windhawk: Explorer is marked stopped (flag and file with the helper's pid) before it is stopped and unmarked once the shell is up");
+                {
+                    // Время, которое пишет MarkStopped, читается обратно как «сейчас» в UTC, в каком бы поясе ни были часы
+                    double off = (Windhawk.MarkTime(markText) - DateTime.UtcNow).TotalSeconds;
+                    Check(markText != null && Windhawk.MarkTime(markText).Kind == DateTimeKind.Utc && off <= 1 && off > -120, "windhawk: the marker's own time reads back as now in UTC, got " + off + " s off");
+                }
                 bool okSaid;
-                calls.Clear(); helper = Windhawk.Cancelled;
-                Check(Windhawk.Run("install", null) == Windhawk.Cancelled && calls[calls.Count - 1] == "start" && Windhawk.Said(Windhawk.Cancelled, "install", out okSaid) == "Вы отменили — ничего не изменилось" && !okSaid, "windhawk: a cancelled UAC still starts Explorer");
+                calls.Clear(); notStarted = Windhawk.Cancelled;
+                Check(Windhawk.Run("install", null) == Windhawk.Cancelled && said() == installed2 && unmarked() && Windhawk.Said(Windhawk.Cancelled, "install", out okSaid) == "Вы отменили — ничего не изменилось" && !okSaid, "windhawk: a cancelled UAC leaves Explorer alone");
+                calls.Clear(); notStarted = Windhawk.NotStarted;
+                Check(Windhawk.Run("restore", null) == Windhawk.NotStarted && said() == "elevate --windhawk restore" && unmarked(), "windhawk: a helper that did not start leaves Explorer alone; restore downloads nothing");
+                notStarted = 0;
+                calls.Clear(); helper = Windhawk.BadFile; script = "refuse";
+                Check(Windhawk.Run("install", null) == Windhawk.BadFile && said() == installed2 && unmarked(), "windhawk: a helper that refuses before ready (files did not match) — Explorer is not touched at all");
+                // Менять нечего: помощник вышел с Done до «готов» — Проводник не тронут, и итог не говорит, что его перезапустили
+                calls.Clear(); helper = Windhawk.Done;
+                Check(Windhawk.Run("install", null) == Windhawk.AlreadyDone && said() == installed2 && unmarked(), "windhawk: nothing to change (Done before ready) — AlreadyDone, Explorer is not touched");
+                Check(Windhawk.Said(Windhawk.AlreadyDone, "install", out okSaid) == "Готово — всё уже на месте" && okSaid
+                    && Windhawk.Said(Windhawk.AlreadyDone, "restore", out okSaid) == "Готово — всё уже как было" && okSaid, "windhawk: nothing to change is a success that does not mention restarting Explorer");
+                script = "go";
                 calls.Clear(); helper = Windhawk.Failed;
-                Check(Windhawk.Run("restore", null) == Windhawk.Failed && string.Join(",", calls.ToArray()) == "stop,elevate --windhawk restore,start", "windhawk: a failed helper still starts Explorer; restore downloads nothing");
-                calls.Clear(); helperThrows = true;
-                Check(Windhawk.Run("install", null) == Windhawk.Failed && calls[calls.Count - 1] == "start", "windhawk: a crashing helper still starts Explorer");
-                helperThrows = false;
+                Check(Windhawk.Run("restore", null) == Windhawk.Failed && said() == "elevate --windhawk restore,stop,wrote,start" && unmarked(), "windhawk: a failed helper still starts Explorer");
+                calls.Clear(); helper = Windhawk.Done; stopThrows = true;
+                Check(Windhawk.Run("install", null) == Windhawk.Failed && said() == installed2 + ",stop,cancelled,start" && unmarked(), "windhawk: an error while stopping Explorer — the helper is cancelled, Explorer is started");
+                stopThrows = false;
                 calls.Clear(); stops = false;
-                Check(Windhawk.Run("install", null) == Windhawk.ExplorerStuck && !calls.Exists(delegate(string s) { return s.StartsWith("elevate"); }) && calls[calls.Count - 1] == "start", "windhawk: Explorer that will not stop — no helper, Explorer is started again");
+                Check(Windhawk.Run("install", null) == Windhawk.ExplorerStuck && said() == installed2 + ",stop,cancelled,start" && unmarked(), "windhawk: Explorer that will not stop — the helper is cancelled and has exited before Explorer is started");
                 stops = true;
                 calls.Clear(); fetchFails = true;
-                Check(Windhawk.Run("install", null) == Windhawk.NoDownload && string.Join(",", calls.ToArray()) == "fetch" && Windhawk.Said(Windhawk.NoDownload, "install", out okSaid).StartsWith("Не удалось скачать"), "windhawk: a failed download does not touch Explorer");
+                Check(Windhawk.Run("install", null) == Windhawk.NoDownload && said() == "fetch" && Windhawk.Said(Windhawk.NoDownload, "install", out okSaid).StartsWith("Не удалось скачать"), "windhawk: a failed download does not touch Explorer");
+                fetchFails = false;
                 Check(Windhawk.Said(Windhawk.Done, "install", out okSaid) == "Готово — Проводник перезапущен" && okSaid, "windhawk: success says Explorer was restarted");
+
+                // Помощник не сказал «готов» вовремя: «отмена», Проводник не тронут; пока помощник жив, новое действие не начинается
+                Windhawk.ReadyMs = 100; Windhawk.CancelMs = 100;
+                calls.Clear(); script = "silent";
+                Check(Windhawk.Run("restore", null) == Windhawk.TooSlow && said() == "elevate --windhawk restore" && unmarked() && Windhawk.HelperBusy, "windhawk: no ready in time — the helper is cancelled, Explorer is untouched");
+                Check(Windhawk.Said(Windhawk.TooSlow, "restore", out okSaid) == "Помощник с правами администратора не ответил вовремя — Проводник не тронут, попробуйте ещё раз" && !okSaid,
+                    "windhawk: no ready in time says so, not «Windows did not let the mods be written»");
+                calls.Clear(); script = "go";
+                Check(Windhawk.Run("restore", null) == Windhawk.StillRunning && calls.Count == 0 && Windhawk.Said(Windhawk.StillRunning, "restore", out okSaid) == "Прошлое действие с модами ещё не закончилось — попробуйте через минуту" && !okSaid, "windhawk: while the last helper is alive a new action does not start");
+                fakeRelease.Set();
+                Check(settled(), "windhawk: the late helper is let go once it exits");
+                fakeRelease.Reset();
+                Windhawk.ReadyMs = 5000; Windhawk.CancelMs = 5000;
+
+                // Итога нет вовремя (помощник завис после «пиши»): Проводник всё равно запускается, помощника помним.
+                // Запуск Проводника ждёт, пока подменный помощник скажет «wrote»: порядок в журнале вызовов не должен
+                // зависеть от того, успел ли его поток проснуться за HelperMs
+                Windhawk.HelperMs = 100;
+                calls.Clear(); script = "hang"; wroteSeen.Reset();
+                Windhawk.StartExplorer = delegate { wroteSeen.WaitOne(5000); heard("start"); };
+                Check(Windhawk.Run("restore", null) == Windhawk.Failed && said() == "elevate --windhawk restore,stop,wrote,start" && unmarked() && Windhawk.HelperBusy, "windhawk: no result in time — Explorer is started anyway, the helper is kept track of, got " + said());
+                Windhawk.StartExplorer = delegate { heard("start"); if (startFails) throw new Exception("explorer.exe не запустился"); };
+                fakeRelease.Set();
+                Check(settled(), "windhawk: a helper that hung after go is let go once it exits");
+                fakeRelease.Reset();
+                Windhawk.HelperMs = 5000; script = "go";
+
+                // Помощник сказал «готов» и вышел, не дождавшись «пиши» (здесь — ровно когда core.txt собрался останавливать
+                // Проводник): его код, Проводник не останавливается и не запускается, отметки нет
+                {
+                    calls.Clear(); script = "leave"; helper = Windhawk.ExplorerUp; leaveNow.Reset();
+                    var seen = new System.Collections.Generic.List<string>();
+                    int code = Windhawk.Run("restore", delegate(string s)
+                    {
+                        seen.Add(s);
+                        if (s == "Останавливаю Проводник…") { leaveNow.Set(); lastHelper.Gone(5000); }
+                    });
+                    Check(code == Windhawk.ExplorerUp && said() == "elevate --windhawk restore" && unmarked() && string.Join("|", seen.ToArray()) == "Жду разрешения Windows…|Останавливаю Проводник…",
+                        "windhawk: a helper that exits between ready and go — its code, Explorer is neither stopped nor started, got " + code + " " + said());
+                    calls.Clear(); helper = Windhawk.Done; leaveNow.Reset();
+                    code = Windhawk.Run("restore", delegate(string s) { if (s == "Останавливаю Проводник…") { leaveNow.Set(); lastHelper.Gone(5000); } });
+                    Check(code == Windhawk.AlreadyDone && said() == "elevate --windhawk restore" && unmarked(), "windhawk: Done between ready and go is AlreadyDone, Explorer untouched");
+                    script = "go";
+                }
+
+                // core.txt уже завершается: Проводник не останавливается, помощнику — «отмена», «пиши» не звучит
+                calls.Clear(); Windhawk.Leaving = true;
+                Check(Windhawk.Run("restore", null) == Windhawk.ExplorerStuck && said() == "elevate --windhawk restore,cancelled" && unmarked(), "windhawk: while core.txt is leaving Explorer is not stopped and the helper is cancelled");
+                Windhawk.Leaving = false;
+                calls.Clear(); leaveWhileStopping = true;
+                Check(Windhawk.Run("restore", null) == Windhawk.ExplorerStuck && said() == "elevate --windhawk restore,stop,cancelled,start" && unmarked(), "windhawk: core.txt starts leaving while Explorer stops — the helper is never told to write");
+                leaveWhileStopping = false; Windhawk.Leaving = false;
+
+                // Оболочка не поднялась после действия: две попытки, флаг и отметка остаются, итог — ShellDown; кнопка
+                // «Запустить Проводник» (StartAgain) пробует снова
+                calls.Clear(); startFails = true;
+                Check(Windhawk.Run("restore", null) == Windhawk.ShellDown && said() == "elevate --windhawk restore,stop,wrote,start,start" && Windhawk.ShellStopped && System.IO.File.Exists(Windhawk.ShellMarker), "windhawk: explorer.exe that does not start — two tries, the flag and the marker stay, the action says so");
+                Check(Windhawk.Said(Windhawk.ShellDown, "restore", out okSaid) == "Проводник не запустился — запустите его кнопкой «Запустить Проводник»" && !okSaid, "windhawk: the shell that did not come back is not a success");
+                startFails = false; shellComes = false; calls.Clear();
+                // После действия окно решает по ShellStillDown (SettingsPage.ShowIfShellDown): Проводник лежит — окно
+                // показывается на разделе с кнопкой; вернулся — нет
+                Check(Windhawk.ShellStillDown(), "windhawk: an action that ended without Explorer leaves it down — the window shows itself on «Оформление Windows»");
+                Check(!Windhawk.StartAgain() && said() == "start,start" && Windhawk.ShellStopped && System.IO.File.Exists(Windhawk.ShellMarker), "windhawk: explorer.exe without a shell does not count as started");
+                shellComes = true; calls.Clear();
+                Check(Windhawk.StartAgain() && said() == "start" && unmarked() && !Windhawk.ShellStillDown(), "windhawk: the shell is up — the flag and the marker go, and the window is not shown for it");
+                calls.Clear();
+                Check(Windhawk.StartAgain() && calls.Count == 0, "windhawk: Explorer not stopped by us is not started again");
+                // Кнопка «Запустить Проводник» просит сам человек (force): это доходит до запуска explorer.exe; действие и
+                // выход процесса — нет. Оболочка подтвердилась — дескриптор запущенного нами explorer.exe освобождается
+                {
+                    var forces = new System.Collections.Generic.List<bool>();
+                    Windhawk.StartExplorer = delegate(bool force) { forces.Add(force); };
+                    Windhawk.MarkStopped(0); Windhawk.Track(System.Diagnostics.Process.GetCurrentProcess());
+                    bool forcedUp = Windhawk.StartAgain(true);
+                    bool released = !Windhawk.Tracking;
+                    Windhawk.MarkStopped(0);
+                    bool plainUp = Windhawk.StartAgain();
+                    Check(forcedUp && plainUp && unmarked() && released && forces.Count == 2 && forces[0] && !forces[1],
+                        "windhawk: the button asks with force, the action and the exit without; once the shell is confirmed our explorer.exe handle is released");
+                    Windhawk.StartExplorer = delegate { heard("start"); if (startFails) throw new Exception("explorer.exe не запустился"); };
+                }
+                // Проводник лежит (флаг поднят, оболочки нет) — «Вернуть как было» и установка не заперты: действие идёт
+                // как обычно, останавливает то, что осталось от Проводника, и запускает его заново
+                {
+                    Windhawk.MarkStopped(0); shellComes = false; calls.Clear(); helper = Windhawk.Done; script = "go";
+                    bool downBefore = Windhawk.ShellStillDown();
+                    Windhawk.StartExplorer = delegate { heard("start"); shellComes = true; };
+                    int code = Windhawk.Run("restore", null);
+                    Check(downBefore && code == Windhawk.Done && said() == "elevate --windhawk restore,stop,wrote,start" && unmarked(),
+                        "windhawk: while Explorer is down «Вернуть как было» still runs and brings Explorer back, got " + code + " " + said());
+                    Windhawk.StartExplorer = delegate { heard("start"); if (startFails) throw new Exception("explorer.exe не запустился"); };
+                    shellComes = true;
+                }
+                // Что делает запуск Проводника (StartShell) — чистое решение. Шелл, которого попросили выйти, ждут, а потом
+                // завершают — его окна не принимаются за оболочку. Наш зависший explorer.exe заменяется только по просьбе
+                // человека и только когда он живёт без оболочки дольше ShellGiveUpMs
+                {
+                    int give = Windhawk.ShellGiveUpMs;
+                    Check(Windhawk.NextStart(true, 0, true, -1, false, false, 0) == Windhawk.StartStep.WaitPosted && Windhawk.NextStart(true, 7999, true, 5, true, true, 0) == Windhawk.StartStep.WaitPosted,
+                        "explorer start: the shell asked to exit is waited for first, its windows do not count as a shell");
+                    Check(Windhawk.NextStart(true, 8000, true, -1, false, false, 0) == Windhawk.StartStep.KillPosted && Windhawk.NextStart(true, 20000, false, give * 2, true, true, 0) == Windhawk.StartStep.KillPosted,
+                        "explorer start: the shell asked to exit that has not exited in 8 s is ended before anything else");
+                    Check(Windhawk.NextStart(false, 0, true, give * 2, true, true, 0) == Windhawk.StartStep.Up && Windhawk.NextStart(false, 0, true, -1, false, false, 0) == Windhawk.StartStep.Up,
+                        "explorer start: a shell is there — nothing is started or ended");
+                    Check(Windhawk.NextStart(false, 0, false, 0, false, false, 0) == Windhawk.StartStep.WaitOwn && Windhawk.NextStart(false, 0, false, give * 2, false, true, 0) == Windhawk.StartStep.WaitOwn
+                        && Windhawk.NextStart(false, 0, false, give - 1, true, false, 0) == Windhawk.StartStep.WaitOwn,
+                        "explorer start: our explorer.exe is alive — no second one; without force, or when it is young, it is waited for");
+                    Check(Windhawk.NextStart(false, 0, false, give, true, false, 0) == Windhawk.StartStep.KillOwn && Windhawk.NextStart(false, 0, false, give * 10, true, true, 0) == Windhawk.StartStep.KillOwn,
+                        "explorer start: the person asks (force) and our explorer.exe has lived without a shell for ShellGiveUpMs — it is ended and a new one started");
+                    Check(Windhawk.NextStart(false, 0, false, -1, true, true, 0) == Windhawk.StartStep.WaitOther && Windhawk.NextStart(false, 0, false, -1, false, true, 2999) == Windhawk.StartStep.WaitOther
+                        && Windhawk.NextStart(false, 0, false, -1, false, true, 3000) == Windhawk.StartStep.Run,
+                        "explorer start: someone else's explorer.exe without a shell is given 3 s to bring one, then ours is started");
+                    Check(Windhawk.NextStart(false, 0, false, -1, false, false, 0) == Windhawk.StartStep.Run && Windhawk.NextStart(false, 0, false, -1, true, false, 0) == Windhawk.StartStep.Run,
+                        "explorer start: no shell and no explorer.exe at all — ours is started");
+                }
+
+                // Второй explorer.exe — только когда первый вышел. Запущенный нами жив, а оболочки нет — ждём её дальше
+                // ShellRiseMs, всего до ShellGiveUpMs, и сдаёмся, не запустив второй; поднял оболочку позже — дождались
+                {
+                    Windhawk.MarkStopped(0); shellComes = false; launchedAlive = true; Windhawk.ShellGiveUpMs = 200; calls.Clear();
+                    var waited = System.Diagnostics.Stopwatch.StartNew();
+                    bool up = Windhawk.StartAgain();
+                    long took = waited.ElapsedMilliseconds;
+                    Check(!up && said() == "start" && took >= 200 && took < 5000 && Windhawk.ShellStopped && System.IO.File.Exists(Windhawk.ShellMarker),
+                        "windhawk: our explorer.exe is alive without a shell — no second explorer.exe, the wait is bounded, the flag and the marker stay, took " + took + " ms, got " + said());
+                    Windhawk.ShellGiveUpMs = 3000; calls.Clear();
+                    var rise = System.Diagnostics.Stopwatch.StartNew();
+                    Windhawk.ShellUp = delegate { return rise.ElapsedMilliseconds >= 150; };   // позже ShellRiseMs (50)
+                    Check(Windhawk.StartAgain() && said() == "start" && unmarked(), "windhawk: our explorer.exe brings the shell after ShellRiseMs — it is waited for, no second explorer.exe");
+                    Windhawk.ShellUp = delegate { return shellComes; };
+                    launchedAlive = false; shellComes = true; Windhawk.ShellGiveUpMs = 200;
+                }
+
+                // Проводник вернули другим путём (диспетчер задач, Windows). Пока оболочки нет — он «не вернулся»: сеанс
+                // просит подождать, папка не открывается, а флаг не трогается. Оболочка на месте — уже не в счёт, ещё до
+                // того, как таймер окна опустит флаг; а таймер (ShellCameBack) опускает его и убирает отметку — один раз
+                {
+                    Func<string> journalTail = delegate
+                    {
+                        string[] lines = System.IO.File.Exists(Journal.File) ? System.IO.File.ReadAllLines(Journal.File) : new string[0];
+                        return lines.Length > 0 ? lines[lines.Length - 1] : "";
+                    };
+                    int asked = 0;
+                    Windhawk.ShellUp = delegate { asked++; return shellComes; };
+                    Check(!Windhawk.ShellStillDown() && !Windhawk.ShellCameBack() && asked == 0, "windhawk: Explorer not stopped by us is never down, and the shell is not even asked");
+                    Windhawk.MarkStopped(0); shellComes = false;
+                    Check(Windhawk.ShellStillDown() && !Windhawk.ShellCameBack() && Windhawk.ShellStopped && System.IO.File.Exists(Windhawk.ShellMarker),
+                        "windhawk: stopped by us and no shell — still down, nothing is cleared");
+                    // И сеанс просим подождать: WPF закрывает core.txt сразу, и отмени потом выход — не осталось бы ни Проводника,
+                    // ни core.txt (Windows всё равно даёт «Всё равно выйти»)
+                    Check(Program.EndingRefused(false, Windhawk.RecoveringHelper, Windhawk.ShellStillDown()) && MainWindow.FolderBlocked(null, false, Windhawk.ShellStillDown()) == MainWindow.ShellDownText,
+                        "windhawk: while Explorer is still down the folder does not open, and Windows is asked to wait with signing out");
+                    shellComes = true;
+                    Check(!Windhawk.ShellStillDown() && MainWindow.FolderBlocked(null, false, Windhawk.ShellStillDown()) == null && !Program.EndingRefused(false, false, Windhawk.ShellStillDown()) && Windhawk.ShellStopped,
+                        "windhawk: Explorer brought back by someone else no longer counts as down, even before the flag is cleared");
+                    Windhawk.Track(System.Diagnostics.Process.GetCurrentProcess());
+                    Check(Windhawk.ShellCameBack() && unmarked() && !Windhawk.Tracking && journalTail().Contains("Проводник вернулся без core.txt"), "windhawk: the window's timer clears the flag and the marker once the shell is back (and lets our explorer.exe handle go), and the journal says so, got: " + journalTail());
+                    Check(!Windhawk.ShellCameBack(), "windhawk: …and only once");
+                    // Замок занят: Проводник как раз запускают (StartAgain) — поток окна не ждёт, а флаг опустит StartAgain
+                    Windhawk.MarkStopped(0);
+                    var inside = new ManualResetEvent(false);
+                    var letOut = new ManualResetEvent(false);
+                    Windhawk.StartExplorer = delegate { heard("start"); inside.Set(); letOut.WaitOne(5000); };
+                    bool startedAgain = false;
+                    var starter = new Thread(delegate() { startedAgain = Windhawk.StartAgain(); }) { IsBackground = true };
+                    starter.Start();
+                    inside.WaitOne(5000);
+                    var clock = System.Diagnostics.Stopwatch.StartNew();
+                    bool cleared = Windhawk.ShellCameBack();
+                    long took = clock.ElapsedMilliseconds;
+                    letOut.Set();
+                    starter.Join(5000);
+                    Check(!cleared && took < 1000 && startedAgain && unmarked(), "windhawk: while Explorer is being started the timer does not wait for it, got " + took + " ms");
+                    Windhawk.StartExplorer = delegate { heard("start"); if (startFails) throw new Exception("explorer.exe не запустился"); };
+                    Windhawk.ShellUp = delegate { return shellComes; };
+                }
+
+                // Выход процесса: Проводник остановлен нами — запускаем; не нами — не трогаем. После этого его никто не остановит
+                Check(Windhawk.MarkStopped(0), "windhawk: a stop is marked while core.txt is not leaving");
+                calls.Clear();
+                Windhawk.ShellBack("selftest", 100);
+                Check(said() == "start" && unmarked() && Windhawk.Leaving, "windhawk: on exit Explorer stopped by us is started and the marker is removed");
+                Check(!Windhawk.MarkStopped(0) && unmarked(), "windhawk: once core.txt is leaving nothing marks Explorer stopped again");
+                Windhawk.Leaving = false; calls.Clear();
+                Windhawk.ShellBack("selftest", 100);
+                Check(calls.Count == 0 && Windhawk.Leaving, "windhawk: on exit Explorer not stopped by us is left alone");
+                Windhawk.Leaving = false;
+                // Выход посреди записи: помощнику — «отмена», ждём его недолго и запускаем Проводник — один раз
+                {
+                    calls.Clear(); script = "hang"; Windhawk.HelperMs = 10000;
+                    int code = int.MinValue;
+                    var run = new Thread(delegate() { code = Windhawk.Run("restore", null); }) { IsBackground = true };
+                    run.Start();
+                    var sw = System.Diagnostics.Stopwatch.StartNew();
+                    while (!said().EndsWith("wrote") && sw.ElapsedMilliseconds < 5000) Thread.Sleep(5);
+                    Windhawk.ShellBack("selftest", 100);
+                    bool startedOnExit = said() == "elevate --windhawk restore,stop,wrote,start" && unmarked();
+                    fakeRelease.Set();
+                    bool joined = run.Join(5000);
+                    Check(startedOnExit && joined && code == Windhawk.Done && said() == "elevate --windhawk restore,stop,wrote,start", "windhawk: exit in the middle of an action starts Explorer once, without waiting long for the helper");
+                    fakeRelease.Reset(); script = "go"; Windhawk.HelperMs = 5000; Windhawk.Leaving = false;
+                }
+                // Падение посреди записи: помощника ждём до CrashHelperMs — дописал за секунды, и Проводник запускается
+                // уже после него, один раз. Обычному выходу .NET даёт пару секунд — там ждём недолго
+                {
+                    Check(Windhawk.CrashHelperMs >= 30000 && Windhawk.ExitHelperMs <= 1000, "windhawk: a crash waits up to 30 s for the helper, an ordinary exit only a second");
+                    calls.Clear(); script = "slow"; Windhawk.HelperMs = 10000;
+                    int code = int.MinValue;
+                    var run = new Thread(delegate() { code = Windhawk.Run("restore", null); }) { IsBackground = true };
+                    run.Start();
+                    var sw = System.Diagnostics.Stopwatch.StartNew();
+                    while (!said().EndsWith("wrote") && sw.ElapsedMilliseconds < 5000) Thread.Sleep(5);
+                    new Thread(delegate() { Thread.Sleep(300); fakeRelease.Set(); }) { IsBackground = true }.Start();   // дописывает за 0,3 с
+                    var crash = System.Diagnostics.Stopwatch.StartNew();
+                    Windhawk.ShellBack("selftest", Windhawk.CrashHelperMs);
+                    long took = crash.ElapsedMilliseconds;
+                    bool joined = run.Join(5000);
+                    Check(said() == "elevate --windhawk restore,stop,wrote,finished,start" && unmarked() && joined && code == Windhawk.Done && took >= 250 && took < 5000,
+                        "windhawk: a crash while the helper writes waits for it to finish, then starts Explorer once, got " + said() + " in " + took + " ms");
+                    fakeRelease.Reset(); script = "go"; Windhawk.HelperMs = 5000; Windhawk.Leaving = false;
+                }
+
+                // Следующий запуск после обрыва: решение — чистая функция, ожидание — подменными часами
+                Check(Windhawk.OnLaunch(false, false, false, false, 0) == Windhawk.AfterMark.Nothing && Windhawk.OnLaunch(false, true, true, true, 0) == Windhawk.AfterMark.Nothing, "explorer on launch: no marker — nothing to do");
+                Check(Windhawk.OnLaunch(true, true, true, true, 0) == Windhawk.AfterMark.WaitHelper && Windhawk.OnLaunch(true, true, false, false, 0) == Windhawk.AfterMark.WaitHelper, "explorer on launch: the helper of the last run still works — wait for it first");
+                Check(Windhawk.OnLaunch(true, false, true, true, 0) == Windhawk.AfterMark.Forget && Windhawk.OnLaunch(true, false, true, false, 0) == Windhawk.AfterMark.Forget, "explorer on launch: a marker and a living shell — the marker is only removed");
+                Check(Windhawk.OnLaunch(true, false, false, true, 0) == Windhawk.AfterMark.WaitShell && Windhawk.OnLaunch(true, false, false, true, Windhawk.ShellLoginMs) == Windhawk.AfterMark.GiveUp,
+                    "explorer on launch: a living explorer.exe without a shell yet (signing in) — wait for the shell; a second explorer.exe is never started, after the wait we give up");
+                Check(Windhawk.OnLaunch(true, false, false, false, 0) == Windhawk.AfterMark.Start && Windhawk.OnLaunch(true, false, false, false, Windhawk.ShellLoginMs) == Windhawk.AfterMark.Start, "explorer on launch: a marker and no explorer.exe at all — explorer.exe is started");
+                Check(Windhawk.MarkHelper("2026-12-15T10:00:00 core.txt 1 helper 4242") == 4242 && Windhawk.MarkHelper("2026-12-15T10:00:00 core.txt 1") == 0 && Windhawk.MarkHelper(null) == 0, "explorer on launch: the helper's pid is read from the marker");
+                {
+                    // Подменный мир: есть ли explorer.exe и с какой паузы есть оболочка. brings — что приносит запуск
+                    // explorer.exe: shell — процесс и оболочку через одну паузу; process — живой процесс без оболочки;
+                    // nothing — ничего (вышел сразу)
+                    // explorerAt — когда запущен explorer.exe, который есть в сеансе: отметка в 10:00 по местному времени,
+                    // свежий — позже. Сравнивается всё в UTC (MarkTime)
+                    int launched = 0, slept = 0, helperLeft = 0, askedPid = 0, shellAfter = -1, helperSleeps = 0;
+                    bool explorerThere = false, launchFails = false;
+                    string brings = "shell";
+                    var markAt = new DateTime(2026, 12, 15, 10, 0, 0, DateTimeKind.Local).ToUniversalTime();
+                    DateTime afterMark = markAt.AddMinutes(5), explorerAt = afterMark, askedSince = DateTime.MinValue;
+                    Windhawk.ShellLoginMs = 50;
+                    Action launch = delegate
+                    {
+                        launched++;
+                        if (launchFails) throw new Exception("нет explorer.exe");
+                        if (brings != "nothing") { explorerThere = true; explorerAt = afterMark; }
+                        if (brings == "shell") shellAfter = slept + 1;
+                    };
+                    Func<bool> up = delegate { return shellAfter >= 0 && slept >= shellAfter; };
+                    Func<DateTime, bool> exp = delegate(DateTime since) { askedSince = since; return explorerThere && Windhawk.StartedSince(explorerAt, since); };
+                    Func<int, bool> alive = delegate(int p) { askedPid = p; return helperLeft-- > 0; };
+                    Action<int> sleep = delegate(int ms) { slept++; if (Windhawk.RecoveringHelper) helperSleeps++; };
+                    Action<string> mark = delegate(string text)
+                    {
+                        System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(Windhawk.ShellMarker));
+                        System.IO.File.WriteAllText(Windhawk.ShellMarker, text);
+                        explorerThere = false; explorerAt = afterMark; shellAfter = -1; helperLeft = 0; brings = "shell"; launchFails = false;
+                        Windhawk.ShellStopped = false;
+                    };
+                    Func<bool> marked = delegate { return System.IO.File.Exists(Windhawk.ShellMarker); };
+                    Func<string> tail = delegate
+                    {
+                        string[] lines = System.IO.File.Exists(Journal.File) ? System.IO.File.ReadAllLines(Journal.File) : new string[0];
+                        return lines.Length > 0 ? lines[lines.Length - 1] : "";
+                    };
+                    Action recover = delegate { slept = 0; launched = 0; Windhawk.RecoverShell(up, exp, alive, launch, sleep); };
+                    const string plain = "2026-12-15T10:00:00 core.txt 1", withHelper = "2026-12-15T10:00:00 core.txt 1 helper 4242";
+                    System.IO.File.Delete(Windhawk.ShellMarker);
+                    recover();
+                    Check(launched == 0 && slept == 0, "explorer on launch: no marker — explorer.exe is not started");
+                    mark(plain); shellAfter = 0;
+                    Windhawk.Track(System.Diagnostics.Process.GetCurrentProcess());
+                    recover();
+                    Check(launched == 0 && !marked() && !Windhawk.ShellStopped && !Windhawk.Tracking, "explorer on launch: a shell is there — the marker goes, explorer.exe is not started, our explorer.exe handle is let go");
+                    mark(withHelper); helperLeft = 3; helperSleeps = 0;
+                    recover();
+                    Check(askedPid == 4242 && launched == 1 && slept == 4 && !marked(), "explorer on launch: the last helper still works — its exit is waited for, then explorer.exe is started and the marker goes once the shell is up, slept " + slept);
+                    // Пока ждём помощника — сеанс просят подождать; ждём оболочку — уже нет
+                    Check(helperSleeps == 3 && !Windhawk.RecoveringHelper && !Windhawk.Recovering, "explorer on launch: only the wait for the last helper holds the session end, got " + helperSleeps);
+                    mark(plain); explorerThere = true; shellAfter = 2;
+                    recover();
+                    Check(slept == 2 && launched == 0 && !marked() && askedSince == markAt, "explorer on launch: explorer.exe brings the shell while we wait — no second explorer.exe; only explorer.exe started after the marker's time counts");
+                    mark(plain); explorerThere = true;
+                    recover();
+                    Check(slept == 50 / 5 && launched == 0 && marked() && tail().Contains("второй не запускаю"), "explorer on launch: a living explorer.exe that never brings a shell — no second explorer.exe, the marker stays, got: " + tail());
+                    // Не дождались — флаг поднимается, как после действия без Проводника: кнопка «Запустить Проводник», окно
+                    // не прячется и не закрывается, а вернётся Проводник другим путём — флаг опустит таймер окна
+                    Check(Windhawk.ShellStopped && !Windhawk.Recovering, "explorer on launch: giving up raises the flag — the window offers «Запустить Проводник» and does not close");
+                    mark(plain); brings = "process";
+                    recover();
+                    Check(launched == 1 && slept == 50 / 5 && marked() && Windhawk.ShellStopped, "explorer on launch: our explorer.exe lives but brings no shell — no second one, the marker stays, the flag is raised");
+                    mark(plain); brings = "nothing";
+                    recover();
+                    Check(launched == 2 && marked() && Windhawk.ShellStopped && tail().Contains("дважды вышел"), "explorer on launch: explorer.exe that exits at once is started again only once, then the marker stays and the flag is raised, got: " + tail());
+                    mark(plain); launchFails = true;
+                    recover();
+                    Check(launched == 1 && marked() && Windhawk.ShellStopped, "explorer on launch: explorer.exe that did not start keeps the marker and raises the flag");
+                    // Сдались, а оболочка появилась ровно тогда — флаг не нужен: её видно уже на первом взгляде после решения
+                    {
+                        mark(plain); explorerThere = true;
+                        int looks = 0, decide = Windhawk.ShellLoginMs / Math.Max(1, Windhawk.ShellPollMs) + 1;
+                        Windhawk.RecoverShell(delegate { return ++looks > decide; }, exp, alive, launch, sleep);
+                        Check(looks == decide + 1 && marked() && !Windhawk.ShellStopped, "explorer on launch: the shell that shows up just as we give up does not raise the flag, looked " + looks);
+                    }
+                    // Окна папок в отдельных процессах пережили остановку Проводника — они старше отметки и оболочку не
+                    // поднимут: их не ждём, а сразу запускаем свой explorer.exe
+                    mark(plain); explorerThere = true; explorerAt = markAt.AddMinutes(-30);
+                    recover();
+                    Check(launched == 1 && slept == 1 && !marked() && !Windhawk.ShellStopped, "explorer on launch: folder windows that outlived the stop do not count as a shell coming up — explorer.exe is started at once");
+                    Check(Windhawk.MarkTime(plain) == markAt && Windhawk.MarkTime(plain).Kind == DateTimeKind.Utc && Windhawk.MarkTime("2026-12-15T10:00:00") == markAt
+                        && Windhawk.MarkTime("вчера core.txt 1") == DateTime.MinValue && Windhawk.MarkTime(null) == DateTime.MinValue,
+                        "explorer on launch: the marker's local time (old format) is read back as UTC; a marker without it counts every explorer.exe as fresh");
+                    {
+                        var utc = new DateTime(2026, 12, 15, 7, 0, 0, DateTimeKind.Utc);
+                        DateTime full = Windhawk.MarkTime("2026-12-15T07:00:00.0000000Z core.txt 1 helper 4242"), whole = Windhawk.MarkTime("2026-12-15T07:00:00Z core.txt 1");
+                        Check(full == utc && full.Kind == DateTimeKind.Utc && whole == utc && whole.Kind == DateTimeKind.Utc
+                            && Windhawk.MarkTime("2026-12-15T07:00:00.0000000Z") == utc && Windhawk.MarkTime("2026-12-15T07:00Z core.txt 1") == DateTime.MinValue,
+                            "explorer on launch: a UTC marker time (with Z, with or without fractions) is read as it is, not shifted by the time zone");
+                        // Местное первое поле в час перевода часов неоднозначно — поле utc в конце важнее его; битое поле utc не мешает
+                        Check(Windhawk.MarkTime("2026-10-25T02:30:00 core.txt 1 helper 4242 utc 2026-12-15T07:00:00.0000000Z") == utc
+                            && Windhawk.MarkTime("2026-12-15T10:00:00 core.txt 1 helper 4242 utc вчера") == markAt
+                            && Windhawk.MarkTime("2026-12-15T10:00:00 core.txt 1 helper utc") == markAt,
+                            "explorer on launch: the marker's trailing utc field wins over the local first field; a broken utc field falls back to it");
+                    }
+                    Check(Windhawk.StartedSince(markAt.AddMilliseconds(500), markAt) && Windhawk.StartedSince(markAt, markAt) && Windhawk.StartedSince(markAt.AddSeconds(-1), markAt),
+                        "explorer on launch: the marker keeps whole seconds — explorer.exe of the same second counts as fresh");
+                    Check(Windhawk.MarkSlack == TimeSpan.FromMinutes(2) && Windhawk.StartedSince(markAt.AddSeconds(-119), markAt) && Windhawk.StartedSince(markAt - Windhawk.MarkSlack, markAt)
+                        && !Windhawk.StartedSince(markAt.AddMinutes(-3), markAt) && Windhawk.StartedSince(DateTime.MinValue, DateTime.MinValue) && Windhawk.StartedSince(markAt.AddYears(-1), new DateTime(1, 1, 1, 0, 1, 0)),
+                        "explorer on launch: clocks set back by up to 2 minutes still count explorer.exe as fresh; a marker without a time never throws");
+                    // Часы перевели назад: свежий explorer.exe «старше» отметки на минуту — его ждут, второй не запускается
+                    mark(plain); explorerThere = true; explorerAt = markAt.AddMinutes(-1); shellAfter = 2;
+                    recover();
+                    Check(slept == 2 && launched == 0 && !marked(), "explorer on launch: explorer.exe a minute «older» than the marker (clock set back) is waited for — no second explorer.exe");
+                    mark(plain); Windhawk.ShellStopped = true;
+                    recover();
+                    Check(launched == 0 && marked(), "explorer on launch: an action of this run owns the marker — it is left alone");
+                    Windhawk.ShellStopped = false;
+                    recover();
+                    Check(launched == 1 && slept == 1 && !marked(), "explorer on launch: no explorer.exe — one is started, and the marker goes once the shell is confirmed");
+                    mark(withHelper); helperLeft = int.MaxValue;
+                    recover();
+                    Check(launched == 1 && !marked() && slept == (Windhawk.ExplorerWaitMs + 30000) / 5 + 1, "explorer on launch: a helper that never exits is waited for only so long");
+                }
 
                 // Демо-состояния для снимков
                 Check(!Windhawk.Demo("none").Found && Windhawk.Demo("portable").Problem != null && Windhawk.Demo("engine2").Problem != null && Windhawk.Demo("").CanInstall && Windhawk.Demo("").Backup
@@ -736,7 +1439,15 @@ namespace DevTxt.Core
             {
                 if (busy != null) busy.Dispose();
                 Windhawk.InstallOverride = null; Windhawk.DataOverride = null; Windhawk.RegOverride = null; Windhawk.ManifestOverride = null; Windhawk.Trace = null;
+                fakeRelease.Set();   // подменные помощники выходят; само событие не закрываем — его ещё могут ждать их потоки
                 Windhawk.Fetch = keepFetch; Windhawk.StopExplorer = keepStop; Windhawk.Elevate = keepElevate; Windhawk.StartExplorer = keepStart; Windhawk.ExplorerRunning = keepUp;
+                Windhawk.ShellUp = keepShellUp; Windhawk.LaunchedAlive = keepLaunched;
+                Windhawk.ExplorerWaitMs = keepWait; Windhawk.ExplorerQuietMs = keepQuiet; Windhawk.ExplorerPollMs = keepPoll;
+                Windhawk.ReadyMs = keepReady; Windhawk.HelperMs = keepHelper; Windhawk.CancelMs = keepCancel; Windhawk.ShellRiseMs = keepRise; Windhawk.ShellLoginMs = keepLogin; Windhawk.ShellPollMs = keepShellPoll;
+                Windhawk.ShellGiveUpMs = keepGiveUp;
+                Windhawk.ShellStopped = false; Windhawk.Leaving = false;
+                Windhawk.Track(null);   // подставной «запущенный explorer.exe» проверок не остаётся
+                if (State.DirOverride != null) try { System.IO.File.Delete(Windhawk.ShellMarker); } catch { }
                 try { hkcu.DeleteSubKeyTree(testRoot, false); } catch { }
                 try
                 {
@@ -750,6 +1461,80 @@ namespace DevTxt.Core
         }
 
         // Разбор и правка JSON с сохранением текста: всё, кроме изменённого, остаётся байт в байт
+        // Журнал core.log: строка — время и текст; больше предела — файл уходит в core.old.log, прежний стирается;
+        // пишут несколько потоков сразу; ошибка записи ничего не роняет. Всё — во временной папке
+        static void JournalChecks()
+        {
+            Check(Journal.File.StartsWith(System.IO.Path.GetTempPath(), StringComparison.OrdinalIgnoreCase) && System.IO.Path.GetFileName(Journal.File) == "core.log", "journal: core.log lives next to the settings (a temp folder for the checks)");
+            string dir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "core.txt-journal-" + System.Diagnostics.Process.GetCurrentProcess().Id);
+            string log = System.IO.Path.Combine(dir, "core.log"), old = System.IO.Path.Combine(dir, "core.old.log");
+            try
+            {
+                Check(Journal.OldFile(log) == old, "journal: the old log is core.old.log");
+                Journal.Write(log, "first", 200);
+                string[] lines = System.IO.File.ReadAllLines(log);
+                Check(lines.Length == 1 && System.Text.RegularExpressions.Regex.IsMatch(lines[0], @"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d first$"), "journal: a line is the time (ISO) and the text; the folder is created");
+                // Строка — около 69 байт: третья переходит за 200, четвёртая уже начинает журнал заново
+                for (int i = 0; i < 10; i++) Journal.Write(log, "line " + i + " " + new string('x', 40), 200);
+                string now = System.IO.File.ReadAllText(log), was = System.IO.File.Exists(old) ? System.IO.File.ReadAllText(old) : "";
+                Check(now.Contains("line 9 ") && !now.Contains("line 8 ") && was.Contains("line 6 ") && was.Contains("line 8 ") && !was.Contains("first") && !was.Contains("line 5 "), "journal: past the limit the log moves to core.old.log and starts again; the previous old log is dropped");
+                Check(System.IO.Directory.GetFiles(dir).Length == 2 && new System.IO.FileInfo(log).Length < 200 + 100, "journal: no more than two files, each about the limit");
+
+                // Несколько потоков сразу: ни одна строка не потерялась и не склеилась с другой
+                System.IO.File.Delete(log); System.IO.File.Delete(old);
+                var threads = new System.Collections.Generic.List<Thread>();
+                for (int t = 0; t < 4; t++)
+                {
+                    int n = t;
+                    var th = new Thread(delegate() { for (int i = 0; i < 50; i++) Journal.Write(log, "thread " + n + " line " + i, Journal.Limit); });
+                    threads.Add(th);
+                    th.Start();
+                }
+                foreach (var th in threads) th.Join();
+                lines = System.IO.File.ReadAllLines(log);
+                Check(lines.Length == 200 && Array.TrueForAll(lines, delegate(string l) { return System.Text.RegularExpressions.Regex.IsMatch(l, @"^\S+ thread \d line \d+$"); }), "journal: writes from several threads at once all land, one per line");
+
+                // Записать некуда (на месте папки — файл): журнал молчит, а не бросает
+                bool threw = false;
+                try { Journal.Write(System.IO.Path.Combine(log, "inside", "x.log"), "x", 200); } catch { threw = true; }
+                Check(!threw, "journal: a write that fails throws nothing");
+
+                // Ротация не удалась (core.old.log держит другая программа, не давая его стереть): строка всё равно в журнале
+                System.IO.File.Delete(log);
+                System.IO.File.WriteAllText(old, "held");
+                System.IO.File.WriteAllText(log, new string('y', 300) + "\r\n");
+                using (new System.IO.FileStream(old, System.IO.FileMode.Open, System.IO.FileAccess.Read, System.IO.FileShare.Read))
+                    Journal.Write(log, "kept despite rotation", 200);
+                Check(System.IO.File.ReadAllText(log).Contains("kept despite rotation") && System.IO.File.ReadAllText(old) == "held", "journal: a rotation that fails does not lose the line");
+
+                // Одна и та же ошибка окна: полностью один раз, потом — счёт не чаще раза в минуту; другая — снова полностью
+                {
+                    DateTime clock = new DateTime(2026, 12, 15, 10, 0, 0);
+                    var rep = new Journal.Repeats(delegate { return clock; });
+                    Exception same = null, other = null;
+                    try { throw new InvalidOperationException("same"); } catch (Exception e) { same = e; }
+                    try { throw new ArgumentException("other"); } catch (Exception e) { other = e; }
+                    string first = rep.Next(same);
+                    clock = clock.AddSeconds(10);
+                    string second = rep.Next(same), third = rep.Next(same);
+                    clock = clock.AddSeconds(55);
+                    string summary = rep.Next(same);
+                    clock = clock.AddSeconds(5);
+                    string quiet = rep.Next(same), fresh = rep.Next(other);
+                    Check(first != null && first.Contains("InvalidOperationException") && first.Contains("same") && second == null && third == null && quiet == null, "journal: a repeated window error is written in full only once");
+                    Check(summary == " повторилась, ещё 3 — InvalidOperationException: same" && fresh != null && fresh.Contains("ArgumentException"), "journal: repeats are counted at most once a minute; another error is written in full");
+                }
+
+                // Демо и снимки в журнал не пишут
+                int before = System.IO.File.Exists(Journal.File) ? System.IO.File.ReadAllLines(Journal.File).Length : 0;
+                State.Frozen = true;
+                Journal.Write("demo");
+                State.Frozen = false;
+                Check((System.IO.File.Exists(Journal.File) ? System.IO.File.ReadAllLines(Journal.File).Length : 0) == before, "journal: the demo writes nothing");
+            }
+            finally { State.Frozen = false; try { System.IO.Directory.Delete(dir, true); } catch { } }
+        }
+
         static void JsonDocChecks()
         {
             string sample = "{\r\n  \"Подложка окна\": \"Размытие\",\r\n  \"n\": [1, 1.0, -0.5, 1e5, 2E-3, 12345678901234567890123],\r\n  \"esc\": \"\\u0041\\n\\\"\\\\\\/\",\r\n  \"z\": {}, \"e\": [],\r\n  \"b\": [true, false, null]\r\n}";
@@ -839,7 +1624,10 @@ namespace DevTxt.Core
                 Check(Steam.Dir() == steam && AppOps.Expand(ark.Marker).StartsWith(tmp, StringComparison.OrdinalIgnoreCase), "steam: the checks work in a fake Steam folder only");
                 Check(!Steam.Running() && !Steam.Running(ProcSnap.Take(new string[] { "steam" })), "steam: on a fake folder the real Steam does not count");
 
-                // 1) Установка: файлы на месте, тема и плагин включены, заменённые плагины отключены, остальное — байт в байт
+                // 1) Установка: файлы на месте, тема и плагин включены, заменённые плагины отключены, остальное — байт в байт.
+                //    Резерв config.json пишется через временный файл (оборванная копия осталась бы «резервом» навсегда):
+                //    временный, брошенный прошлой оборванной попыткой, используется заново и не остаётся
+                System.IO.File.WriteAllText(backup + ".core-tmp", "stale", utf);
                 makeZip(manifestOk);
                 var st = new AppStatus { Latest = release };
                 System.Collections.Generic.List<string> off = null;
@@ -851,6 +1639,8 @@ namespace DevTxt.Core
                 Check(bytes(cfg) != null && bytes(cfg)[0] == (byte)'{', "steam: config.json is written without BOM");
                 Check(off != null && off.Count == 2 && off[0] == "size-on-disk" && off[1] == "steam-share", "steam: only the replaced plugins that were enabled are reported");
                 Check(read(backup) == original, "steam: the backup of config.json is the original");
+                Check(same(bytes(backup), utf.GetBytes(original)) && !System.IO.File.Exists(backup + ".core-tmp"), "steam: the backup is written through a temporary file, byte for byte, none is left");
+                Check(!System.IO.File.Exists(System.IO.Path.Combine(plug, Millennium.MemoryFile + ".core-tmp")), "steam: what was before is written through a temporary file, none is left");
                 var mem = Millennium.ReadMemory(plug);
                 Check(mem.Found && mem.Before == "Zehn" && mem.Plugin == "arkada" && mem.Theme == "arkada" && mem.Disabled.Count == 2, "steam: what was before is remembered");
                 var look = new AppStatus();
@@ -858,8 +1648,11 @@ namespace DevTxt.Core
                 Check(look.Installed && look.Version == new Version(0, 3, 0) && !look.Running && !look.NoHost, "steam: the card sees it installed, Steam closed");
                 Check(!System.IO.File.Exists(cfg + ".core-tmp"), "steam: no temporary file is left");
 
-                // 2) Повторная установка (обновление): ничего не портит, резерв и «как было» не трогает, файл не переписывает
+                // 2) Повторная установка (обновление): ничего не портит, резерв и «как было» не трогает, файл не переписывает.
+                //    «Как было» переписывается при каждом обновлении — через временный файл: брошенный прошлой оборванной
+                //    записью используется заново и не остаётся
                 System.IO.File.WriteAllText(backup, "backup", utf);
+                System.IO.File.WriteAllText(System.IO.Path.Combine(plug, Millennium.MemoryFile + ".core-tmp"), "stale", utf);
                 DateTime written = System.IO.File.GetLastWriteTimeUtc(cfg);
                 System.IO.File.SetLastWriteTimeUtc(cfg, written.AddMinutes(-5));
                 written = System.IO.File.GetLastWriteTimeUtc(cfg);
@@ -869,6 +1662,8 @@ namespace DevTxt.Core
                 Check(read(backup) == "backup" && off.Count == 0, "steam: installing again keeps the backup");
                 mem = Millennium.ReadMemory(plug);
                 Check(mem.Before == "Zehn" && mem.Disabled.Count == 2, "steam: installing again keeps what was before");
+                Check(!System.IO.File.Exists(System.IO.Path.Combine(plug, Millennium.MemoryFile + ".core-tmp")) && read(System.IO.Path.Combine(plug, Millennium.MemoryFile)).Contains("before=Zehn"),
+                    "steam: installing again rewrites what was before through a temporary file, none is left");
 
                 // 3) Версия: нет .core-version — из plugin.json
                 System.IO.File.Delete(System.IO.Path.Combine(plug, ".core-version"));
@@ -1138,7 +1933,6 @@ namespace DevTxt.Core
                 string target = System.IO.Path.Combine(AppOps.HomeOverride, "Two", "Two.exe");
                 AppOps.Install(new AppEntry { Id = "selftest-two", Name = "Two", Kind = "portable", Exe = "Two.exe", Process = "CoreTxtNoSuchProcess" }, new AppStatus { Path = target }, in2);
                 Check(System.IO.File.Exists(target) && System.IO.File.Exists(in2), "installing from the stash copies the file and keeps the stash");
-                State.Paths.Remove("selftest-two");
 
                 Stash.Clear("selftest-two");
                 Check(!Stash.Find("selftest-two", out file, out map) && !System.IO.Directory.Exists(System.IO.Path.GetDirectoryName(in2)), "the stash of an app is wiped");
@@ -1228,15 +2022,16 @@ namespace DevTxt.Core
                     System.IO.File.WriteAllText(outside, "app");
                     var st = new AppStatus { Path = outside };
                     Check(AppOps.Outside(one, st), "a program outside the home folder is noticed");
-                    AppOps.Gather(one, st);
+                    string moved = AppOps.Gather(one, st);
                     Check(System.IO.File.Exists(inside) && !System.IO.File.Exists(outside) && !System.IO.Directory.Exists(away), "it moves into the home folder and the empty old folder goes away");
+                    Check(moved == inside && !State.Paths.ContainsKey("selftest-home"), "a move returns the new path and leaves State to the window");
                     Check(!AppOps.Outside(one, new AppStatus { Path = inside }), "inside the home folder there is nothing to move");
+                    Check(AppOps.Gather(one, new AppStatus { Path = inside }) == null, "nothing to move — no path to remember");
                     System.IO.Directory.CreateDirectory(away);
                     System.IO.File.WriteAllText(outside, "copy");
                     AppOps.Gather(one, new AppStatus { Path = outside });
                     Check(!System.IO.File.Exists(outside) && System.IO.File.ReadAllText(inside) == "app", "a second copy outside is removed, the one at home is kept");
                     Check(!AppOps.Outside(new AppEntry { Kind = "installer", Installed = "x" }, new AppStatus { Path = outside }), "what an installer placed is never moved");
-                    State.Paths.Remove("selftest-home");
                 }
                 finally { AppOps.HomeOverride = null; try { System.IO.Directory.Delete(home, true); } catch { } }
                 Check(AppOps.PathFromCommand("\"C:\\A b\\Kapsula.exe\" --wait") == "C:\\A b\\Kapsula.exe" && AppOps.PathFromCommand("C:\\X\\Dock.exe --tray") == "C:\\X\\Dock.exe" && AppOps.PathFromCommand("") == null, "the program path is read from an autostart entry");
@@ -1356,13 +2151,22 @@ namespace DevTxt.Core
                         System.IO.Directory.CreateDirectory(System.IO.Path.Combine(data, "deep")); System.IO.File.WriteAllText(System.IO.Path.Combine(data, "deep", "settings.txt"), "x");
                     };
                     seed();
-                    AppOps.Uninstall(one, new AppStatus { Path = exe }, false);
+                    State.Paths["selftest-remove"] = exe;
+                    bool forget = AppOps.Uninstall(one, new AppStatus { Path = exe }, false);
                     Check(!System.IO.File.Exists(exe) && !System.IO.Directory.Exists(System.IO.Path.GetDirectoryName(exe)), "the program and its empty folder are removed");
+                    Check(forget && State.Paths.ContainsKey("selftest-remove"), "removal says the path is to be forgotten and leaves State to the window");
+                    State.Paths.Remove("selftest-remove");
                     Check(System.IO.File.Exists(System.IO.Path.Combine(data, "deep", "settings.txt")), "settings stay unless asked");
                     seed();
                     AppOps.Uninstall(one, new AppStatus { Path = exe }, true);
                     Check(!System.IO.Directory.Exists(data), "settings are erased when asked");
-                    AppOps.Uninstall(one, new AppStatus(), true);   // не установлено — ничего не делает и не падает
+                    Check(!AppOps.Uninstall(one, new AppStatus(), true), "not installed — nothing is done, nothing to forget");
+                    seed();
+                    bool left = false;
+                    // Папка вне профиля — её стирать нельзя; и её нет, так что даже ошибка проверки ничего бы не стёрла
+                    try { AppOps.Uninstall(new AppEntry { Id = "selftest-remove", Name = "One", Kind = "portable", Exe = "One.exe", Process = "CoreTxtNoSuchProcess", Data = "C:\\core.txt-selftest-no-such-folder" }, new AppStatus { Path = exe }, true); }
+                    catch (DataLeft) { left = true; }
+                    Check(left && !System.IO.File.Exists(exe), "the program is gone but its settings are not safe to erase — DataLeft, so the window still forgets the path");
                 }
                 finally { AppOps.HomeOverride = null; try { System.IO.Directory.Delete(home, true); } catch { } }
 
@@ -1383,6 +2187,7 @@ namespace DevTxt.Core
             JsonDocChecks();
             SteamChecks();
             WindhawkChecks();
+            JournalChecks();
             BlockMapChecks();
 
             // Набор (тема и плагин для Steam): принимается только в папку Steam и раскладывается строго по своим местам
@@ -1517,6 +2322,59 @@ namespace DevTxt.Core
 
                 Check(MainWindow.Columns(640) == 1 && MainWindow.Columns(860) == 2 && MainWindow.Columns(1239) == 2 && MainWindow.Columns(1600) == 3, "card columns follow the width");
                 Check(MainWindow.AllLost(5, 5) && !MainWindow.AllLost(5, 4) && !MainWindow.AllLost(0, 0), "no connection is reported only when every request failed");
+                // Выход, закрытие окна и самообновление ждут работу, которую нельзя оборвать (AnyBusy — это Waiting), и
+                // Проводник, остановленный нами и не вернувшийся: уйди core.txt, его некому было бы вернуть
+                var idle = new Phase[] { Phase.Idle, Phase.Idle };
+                Check(MainWindow.Waiting(null, false, false, false, idle) == null && MainWindow.Waiting(null, false, false, false, new Phase[0]) == null, "exit: nothing running — nothing to wait for");
+                Check(MainWindow.Waiting("Останавливаю Проводник…", false, false, false, idle) == "Дождитесь: останавливаю Проводник…" && MainWindow.Waiting("", false, false, false, idle) == "Дождитесь: меняю оформление Windows…", "exit: a Windhawk action is busy (AnyBusy) and says what it is doing");
+                Check(MainWindow.Waiting("Запускаю Проводник…", true, true, true, new Phase[] { Phase.Installing }) == "Дождитесь: запускаю Проводник…", "exit: a Windhawk action is named first");
+                Check(MainWindow.Waiting(null, false, false, true, idle) == "Дождитесь конца переноса в общую папку", "exit: gathering into one folder is busy");
+                Check(MainWindow.Waiting(null, false, false, false, new Phase[] { Phase.Removing, Phase.Downloading }) == "Дождитесь конца установки" && MainWindow.Waiting(null, false, false, false, new Phase[] { Phase.Idle, Phase.Installing }) == "Дождитесь конца установки", "exit: a download or an install is busy");
+                Check(MainWindow.Waiting(null, false, false, false, new Phase[] { Phase.Idle, Phase.Removing }) == "Дождитесь конца удаления", "exit: a removal is busy");
+                Check(MainWindow.Waiting(null, false, true, false, idle) == "Проводник ещё не запущен — запустите его в разделе «Оформление Windows»" && MainWindow.ShellDownText == MainWindow.Waiting(null, false, true, false, idle),
+                    "exit: Explorer stopped by us and not back — the window does not close (nor does «Выход»), the bottom line says where to start it");
+                Check(MainWindow.Waiting(null, false, true, true, new Phase[] { Phase.Installing }) == MainWindow.ShellDownText, "exit: Explorer that is not back is named before installs and gathering");
+                // Проводник возвращается после прошлого запуска (RecoverShell): его фоновый поток умер бы вместе с процессом
+                Check(MainWindow.Waiting(null, true, false, false, idle) == "Дождитесь: возвращаю Проводник после прошлого запуска…" && MainWindow.RecoveringText == MainWindow.Waiting(null, true, true, true, new Phase[] { Phase.Installing }),
+                    "exit: while Explorer left stopped by the last run is being brought back the window waits for it, and says so first");
+                Check(MainWindow.Waiting("Ставлю моды…", true, false, false, idle) == "Дождитесь: ставлю моды…", "exit: a Windhawk action is named even before bringing Explorer back");
+                // Окно папки — тоже explorer.exe: пока идёт действие с модами, Проводник возвращается или остановлен нами, его не открываем
+                Check(MainWindow.FolderBlocked(null, false, false) == null, "folder: nothing going on — the folder opens");
+                Check(MainWindow.FolderBlocked("Ставлю моды…", false, false) == "Дождитесь: ставлю моды…" && MainWindow.FolderBlocked("Запускаю Проводник…", true, true) == "Дождитесь: запускаю Проводник…", "folder: during a Windhawk action — «Дождитесь: …» instead of a folder window");
+                Check(MainWindow.FolderBlocked(null, false, true) == "Проводник ещё не запущен — запустите его в разделе «Оформление Windows»", "folder: Explorer stopped by us and not back — says where to start it, as the window does on closing");
+                Check(MainWindow.FolderBlocked(null, true, false) == MainWindow.RecoveringText, "folder: while Explorer is being brought back after the last run the folder does not open");
+                // Строка про Проводник, сказанная при попытке открыть папку, уходит сама, когда он вернулся
+                Check(MainWindow.ShellNoticeStale(MainWindow.ShellDownText, false, false) && !MainWindow.ShellNoticeStale(MainWindow.ShellDownText, true, false)
+                    && MainWindow.ShellNoticeStale(MainWindow.RecoveringText, false, false) && !MainWindow.ShellNoticeStale(MainWindow.RecoveringText, false, true)
+                    && !MainWindow.ShellNoticeStale("Не удалось сохранить настройки", false, false) && !MainWindow.ShellNoticeStale(null, false, false),
+                    "bottom line: «Проводник ещё не запущен» and «возвращаю Проводник» go away by themselves once Explorer is back; other lines stay");
+                // Итог «не запустился» в разделе устаревает, когда Проводник вернули другим путём
+                bool okNote;
+                Check(SettingsPage.ShellNoteStale(Windhawk.Said(Windhawk.ShellDown, "restore", out okNote)) && SettingsPage.ShellNoteStale(SettingsPage.ShellAgainFailed)
+                    && !SettingsPage.ShellNoteStale("Проводник запущен") && !SettingsPage.ShellNoteStale(Windhawk.Said(Windhawk.Done, "install", out okNote)) && !SettingsPage.ShellNoteStale(null),
+                    "windows section: «Проводник не запустился» goes once Explorer is back without us; other results stay");
+                // Крестик: в трей — только когда ничего не идёт. Во время действия с модами и возврата Проводника после
+                // прошлого запуска (Closing передаёт их вместе) окно не прячется: они могут кончиться без Проводника, а с ним
+                // пропал бы и трей
+                Check(MainWindow.HideToTray(false, false, false, true, true) && !MainWindow.HideToTray(false, true, false, true, true) && !MainWindow.HideToTray(false, false, true, true, true)
+                    && !MainWindow.HideToTray(true, false, false, true, true) && !MainWindow.HideToTray(false, false, false, false, true) && !MainWindow.HideToTray(false, false, false, true, false),
+                    "closing: hidden to the tray only when no Windhawk action runs, Explorer is not being brought back and is not down");
+                // Возврат Проводника после прошлого запуска кончился, а Проводник лежит — окно показывается на разделе с
+                // кнопкой «Запустить Проводник». Возврат ещё идёт, кончился удачно или его не было — не показывается
+                Check(MainWindow.ShowAfterRecovery(true, false, true) && !MainWindow.ShowAfterRecovery(true, false, false) && !MainWindow.ShowAfterRecovery(true, true, true)
+                    && !MainWindow.ShowAfterRecovery(false, true, true) && !MainWindow.ShowAfterRecovery(false, false, true) && !MainWindow.ShowAfterRecovery(false, false, false),
+                    "explorer on launch: the window shows itself only when bringing Explorer back has just ended and Explorer is still down");
+                // Перенос самого core.txt (он после этого закрывается) ждёт и Проводник: иначе закрыться не дали бы, а копия
+                // прождала бы зря
+                Check(MainWindow.MayMoveSelf(false, false, null, false, false) && !MainWindow.MayMoveSelf(true, false, null, false, false) && !MainWindow.MayMoveSelf(false, true, null, false, false)
+                    && !MainWindow.MayMoveSelf(false, false, "", false, false) && !MainWindow.MayMoveSelf(false, false, null, true, false) && !MainWindow.MayMoveSelf(false, false, null, false, true),
+                    "gather: core.txt moves itself only when nothing runs and Explorer is neither down nor being brought back");
+                // Первый запуск: нижней строки нет, но «Дождитесь…» в ней видно, пока работа идёт
+                Check(MainWindow.WelcomeBottom("Дождитесь конца установки", "Дождитесь конца установки") && !MainWindow.WelcomeBottom(null, null) && !MainWindow.WelcomeBottom(null, "Не удалось сохранить настройки") && !MainWindow.WelcomeBottom("Дождитесь конца установки", "другое"), "welcome: the bottom line shows only while it says «Дождитесь…»");
+                // Завершение сеанса: при действии с модами, пока возврат Проводника ждёт помощника прошлого запуска или пока
+                // Проводник, остановленный нами, не вернулся, просим Windows подождать
+                Check(!Program.EndingRefused(false, false, false) && Program.EndingRefused(true, false, false) && Program.EndingRefused(false, true, false) && Program.EndingRefused(false, false, true),
+                    "session end: refused during a Windhawk action, while the last run's helper may still write, or while Explorer stopped by us is not back");
                 Check(MainWindow.AccentOf(null) == Tokens.Palette.Brand && MainWindow.AccentOf("") == Tokens.Palette.Brand && MainWindow.AccentOf("nonsense") == Tokens.Palette.Brand
                     && MainWindow.AccentOf("#0A84FF") == System.Windows.Media.Color.FromRgb(0x0A, 0x84, 0xFF), "the accent falls back to the brand colour");
                 var order = MainWindow.MergeOrder(new string[] { "new", "aura", "dock" }, new string[] { "aura", "gone-busy", "gone-idle", "dock" }, delegate(string id) { return id == "gone-busy" || id == "aura"; });
@@ -1536,6 +2394,19 @@ namespace DevTxt.Core
                 Check(SettingsPage.ItemSig(item) == sig, "a new value or hint does not rebuild the settings row");
                 item["label"] = "Вверху";
                 Check(SettingsPage.ItemSig(item) != sig, "a new label does rebuild it");
+                // «Замены Windows»: закрытое на доработку и не установленное — без «Установить» (у dock.txt релизы есть,
+                // кнопка поставила бы убранную версию); уже стоит — как у всех
+                var soonApp = new AppEntry { Id = "dock", Name = "Dock", Kind = "portable", Soon = true };
+                var plainApp = new AppEntry { Id = "smena", Name = "Smena", Kind = "portable" };
+                Check(SettingsPage.ReplaceKindOf(soonApp, new AppStatus(), false) == "soon" && SettingsPage.ReplaceKindOf(soonApp, new AppStatus(), true) == "soon", "replacements: an app in development that is not installed offers no install button");
+                Check(SettingsPage.ReplaceKindOf(soonApp, new AppStatus { Path = "x" }, false) == "open" && SettingsPage.ReplaceKindOf(soonApp, new AppStatus { Path = "x" }, true) == "item", "replacements: an app in development that is installed works as usual");
+                Check(SettingsPage.ReplaceKindOf(plainApp, new AppStatus(), false) == "install" && SettingsPage.ReplaceKindOf(plainApp, new AppStatus { Path = "x" }, false) == "open" && SettingsPage.ReplaceKindOf(plainApp, new AppStatus { Path = "x" }, true) == "item", "replacements: a released app — install, open or its setting");
+                // Первый запуск: выбранное, которое каталог потом закрыл на доработку, не ставится и строкой «ждёт очереди»
+                // на третьем шаге не висит — его нет в списке, а если всё же дошло до установки, строка говорит почему
+                Check(MainWindow.HeldBack(soonApp, new AppStatus()) == "В разработке — пока не ставится" && MainWindow.HeldBack(soonApp, new AppStatus { Path = "x" }) == null
+                    && MainWindow.HeldBack(plainApp, new AppStatus()) == null, "install: an app in development that is not installed is refused with a reason; installed or released — not");
+                var pendingIds = MainWindow.WithoutHeld(new string[] { "kapsula", "dock", "metla", "gone" }, delegate(string id) { return id == "dock"; });
+                Check(string.Join(",", pendingIds.ToArray()) == "kapsula,metla,gone", "first run: an app closed for development after it was chosen drops out of the queue, the rest keep their order");
             }
 
             // Семья: core.family и «Не беспокоить»
@@ -1656,28 +2527,33 @@ namespace DevTxt.Core
                 AppOps.HomeOverride = dir;   // проверка не должна оставлять ярлыков в настоящем меню «Пуск»
                 var one = new AppEntry { Id = "selftest-one", Name = "One", Kind = "portable", Exe = "One.exe", Process = "CoreTxtNoSuchProcess" };
                 System.IO.File.WriteAllText(fresh, "new");
-                AppOps.Install(one, new AppStatus { Path = target }, fresh);
+                string kept = AppOps.Install(one, new AppStatus { Path = target }, fresh);
                 Check(System.IO.File.Exists(target) && System.IO.File.ReadAllText(target) == "new", "first install puts the file in place");
+                Check(kept == target && !State.Paths.ContainsKey("selftest-one"), "install returns the path to remember and leaves State to the window");
                 System.IO.File.WriteAllText(fresh, "newer");
                 AppOps.Install(one, new AppStatus { Path = target }, fresh);
                 Check(System.IO.File.ReadAllText(target) == "newer", "update replaces the file");
                 Check(System.IO.Directory.GetFiles(System.IO.Path.GetDirectoryName(target)).Length == 1 && !System.IO.File.Exists(fresh), "nothing is left behind");
-                State.Paths.Remove("selftest-one");
+                AppOps.Remember(one, kept);
+                State.Flush();
+                Check(State.Paths.ContainsKey("selftest-one") && System.IO.File.ReadAllText(State.FilePath).Contains("selftest-one"), "the window remembers the path and saves it into the temporary folder");
+                AppOps.Forget(one);
+                State.Flush();
+                Check(!State.Paths.ContainsKey("selftest-one") && !System.IO.File.ReadAllText(State.FilePath).Contains("selftest-one"), "…and forgets it after removal");
             }
             finally { AppOps.HomeOverride = null; try { System.IO.Directory.Delete(dir, true); } catch { } }
-            Check(System.IO.File.Exists(State.FilePath), "install, move and removal saved their state into the temporary folder");
 
             // Что core.txt помнит о семье, переживает перезапуск; испорченное время окончания выключает «Не беспокоить»,
             // а не роняет окно и меню
             {
                 long now = FamilyState.Now();
                 State.FamilyTray = false; State.Focus = true; State.FocusUntil = now + 3600000;
-                State.Save();
+                SaveNow();
                 State.FamilyTray = true; State.Focus = false; State.FocusUntil = 0;
                 State.Load();
                 Check(!State.FamilyTray && State.Focus && State.FocusUntil == now + 3600000, "one tray icon and «do not disturb» with its end survive a restart");
                 State.Focus = true; State.FocusUntil = 0;
-                State.Save();
+                SaveNow();
                 State.Focus = false;
                 State.Load();
                 Check(State.Focus && State.FocusUntil == 0, "«do not disturb» until switched off survives a restart");
@@ -1692,10 +2568,400 @@ namespace DevTxt.Core
                 Check(CoreFamily.UntilOk(CoreFamily.FocusUntil(1e9, now), now) && !CoreFamily.UntilOk(now + (CoreFamily.MaxFocusMinutes + 2) * 60000.0, now) && !CoreFamily.UntilOk(0, now), "only an end within a week is accepted");
                 State.Frozen = true;
                 System.IO.File.Delete(State.FilePath);
-                State.Save();
+                SaveNow();
                 Check(!System.IO.File.Exists(State.FilePath), "the demo writes nothing");
                 State.Frozen = false;
                 State.Focus = false; State.FocusUntil = 0; State.FamilyTray = true;
+            }
+
+            // Настройки не теряются: запись — через временный файл и замену, прежняя версия остаётся в .bak; испорченный
+            // state.json не делает core.txt только что установленным — настройки берутся из .bak, а сам файл
+            // откладывается в state.broken.json. Всё — во временной папке проверки
+            {
+                var plain = new System.Text.UTF8Encoding(false);
+                string folder = System.IO.Path.Combine(State.Dir, "atomic"), af = System.IO.Path.Combine(folder, "one.json");
+                System.IO.Directory.CreateDirectory(folder);
+                Files.WriteAtomic(af, "first", plain, true);
+                Check(System.IO.File.ReadAllText(af) == "first" && !System.IO.File.Exists(af + ".bak") && !System.IO.File.Exists(af + ".tmp"), "atomic write: a new file appears in place, nothing is left beside it");
+                Files.WriteAtomic(af, "second", plain, true);
+                Check(System.IO.File.ReadAllText(af) == "second" && System.IO.File.ReadAllText(af + ".bak") == "first" && !System.IO.File.Exists(af + ".tmp"), "atomic write: the previous version stays in .bak, no .tmp is left");
+                Files.WriteAtomic(af, "third", plain, false);
+                Check(System.IO.File.ReadAllText(af) == "third" && System.IO.File.ReadAllText(af + ".bak") == "first", "atomic write without a backup leaves .bak alone");
+                Files.WriteAtomic(af, "ё", System.Text.Encoding.UTF8, false);
+                byte[] raw = System.IO.File.ReadAllBytes(af);
+                Check(raw.Length == 5 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF && System.IO.File.ReadAllText(af) == "ё", "atomic write keeps the encoding's BOM, as File.WriteAllText did");
+                // Файл держат открытым без права на удаление (так бывает с антивирусом): замена не выходит
+                using (new System.IO.FileStream(af, System.IO.FileMode.Open, System.IO.FileAccess.Read, System.IO.FileShare.ReadWrite))
+                {
+                    bool refused = false;
+                    try { Files.WriteAtomic(af, plain.GetBytes("refused"), af + ".new", null, false); } catch { refused = true; }
+                    Check(refused && !System.IO.File.Exists(af + ".new"), "atomic write without the fallback fails on a held file and cleans up after itself");
+                    Files.WriteAtomic(af, plain.GetBytes("held"), af + ".core-tmp", null, true);
+                }
+                Check(System.IO.File.ReadAllText(af) == "held" && !System.IO.File.Exists(af + ".core-tmp"), "atomic write with the fallback writes a held file over in place, no temporary file is left");
+                // Запись оборвалась на середине (здесь — нечего писать): недописанный временный файл не остаётся, файл цел
+                bool broke = false;
+                try { Files.WriteAtomic(af, (byte[])null, af + ".tmp", null, true); } catch { broke = true; }
+                Check(broke && !System.IO.File.Exists(af + ".tmp") && System.IO.File.ReadAllText(af) == "held", "atomic write: a write that fails halfway leaves no temporary file and the file as it was");
+                // Резерв не заменить («только чтение») — замена всё равно атомарная, просто без резерва: без запасного пути
+                // (copyOver: false) такая запись прежде падала
+                System.IO.File.WriteAllText(af + ".bak", "old backup");
+                System.IO.File.SetAttributes(af + ".bak", System.IO.FileAttributes.ReadOnly);
+                bool swapped = false;
+                try { Files.WriteAtomic(af, plain.GetBytes("two"), af + ".tmp", af + ".bak", false); swapped = true; } catch { }
+                finally { System.IO.File.SetAttributes(af + ".bak", System.IO.FileAttributes.Normal); }
+                Check(swapped && System.IO.File.ReadAllText(af) == "two" && System.IO.File.ReadAllText(af + ".bak") == "old backup" && !System.IO.File.Exists(af + ".tmp"),
+                    "atomic write: a backup that cannot be replaced does not stop the atomic replacement");
+                // Запасной путь начал переписывать файл и не дописал — такой файл в резерв не кладётся, целый резерв цел;
+                // записанный целиком — снова как обычно
+                System.IO.File.WriteAllText(af + ".bak", "good backup");
+                Files.Mark(af, true);
+                Files.WriteAtomic(af, "next", plain, true);
+                Check(System.IO.File.ReadAllText(af) == "next" && System.IO.File.ReadAllText(af + ".bak") == "good backup" && !Files.IsCut(af), "atomic write: a file left half-written by the fallback is not put into .bak");
+                Files.WriteAtomic(af, "after", plain, true);
+                Check(System.IO.File.ReadAllText(af + ".bak") == "next", "…and once written whole, the next write keeps it in .bak as usual");
+                // Запасной путь с резервом: файл держат без права на удаление — переписан поверх, прежняя версия всё равно
+                // в .bak (через свой временный файл), рядом ничего не осталось
+                using (new System.IO.FileStream(af, System.IO.FileMode.Open, System.IO.FileAccess.Read, System.IO.FileShare.ReadWrite))
+                    Files.WriteAtomic(af, "over", plain, true);
+                Check(System.IO.File.ReadAllText(af) == "over" && System.IO.File.ReadAllText(af + ".bak") == "after" && !System.IO.File.Exists(af + ".tmp") && !System.IO.File.Exists(af + ".bak.tmp") && !Files.IsCut(af),
+                    "atomic write fallback: a held file is written over, the previous version still goes to .bak, nothing is left beside");
+
+                // state.json: второе сохранение оставляет первое в .bak
+                State.Section = "games"; SaveNow();
+                State.Section = "keys"; SaveNow();
+                Check(System.IO.File.ReadAllText(State.BakPath).Contains("\"games\"") && System.IO.File.ReadAllText(State.FilePath).Contains("\"keys\"") && !System.IO.File.Exists(State.FilePath + ".tmp"),
+                    "state.json: a second save keeps the previous one in .bak and leaves no .tmp");
+                // Обрезанный state.json (оборвалась запись) — настройки из .bak, обрезанный файл — в state.broken.json
+                byte[] whole = System.IO.File.ReadAllBytes(State.FilePath), cut = new byte[whole.Length / 2];
+                Array.Copy(whole, cut, cut.Length);
+                System.IO.File.WriteAllBytes(State.FilePath, cut);
+                Func<string> lastLog = delegate
+                {
+                    string[] lines = System.IO.File.Exists(Journal.File) ? System.IO.File.ReadAllLines(Journal.File) : new string[0];
+                    return lines.Length > 0 ? lines[lines.Length - 1] : "";
+                };
+                State.Section = null; State.Restored = false;
+                State.Load();
+                Check(State.Restored && State.Section == "games", "a cut state.json: the settings come from state.json.bak");
+                Check(System.IO.File.Exists(State.BrokenPath) && System.IO.File.ReadAllBytes(State.BrokenPath).Length == cut.Length && !System.IO.File.Exists(State.FilePath), "…and the cut file is put aside as state.broken.json");
+                Check(lastLog().Contains("он отложен в state.broken.json"), "…and the journal says it was put aside, got: " + lastLog());
+                Check(System.IO.File.Exists(State.RestoringPath), "…and state.restoring marks that a whole state.json is not written yet");
+                // core.txt оборвался до первого сохранения: state.json нет, а отметка восстановления есть — снова из резерва
+                State.Section = null; State.Restored = false;
+                State.Load();
+                Check(State.Restored && State.Section == "games" && System.IO.File.Exists(State.RestoringPath), "cut off before the first save: no state.json, state.restoring beside it — the settings come from the backup again");
+                SaveNow();
+                Check(System.IO.File.ReadAllText(State.FilePath).Contains("\"games\"") && System.IO.File.ReadAllText(State.BakPath).Contains("\"games\"") && System.IO.File.Exists(State.BrokenPath) && !System.IO.File.Exists(State.RestoringPath),
+                    "the first save after that writes state.json again, keeps both the backup and the broken file, and the restoring marker goes");
+                // Мусор, а резервной копии нет — настройки не трогаются (по умолчанию, как при первом запуске), мусор всё равно откладывается
+                System.IO.File.WriteAllText(State.FilePath, "not json {");
+                System.IO.File.Delete(State.BakPath);
+                State.Section = "keys"; State.Restored = false;
+                State.Load();
+                Check(!State.Restored && State.Section == "keys" && System.IO.File.ReadAllText(State.BrokenPath) == "not json {" && !System.IO.File.Exists(State.FilePath),
+                    "garbage and no backup: nothing is read, the garbage is still put aside so the first save does not overwrite it");
+                // state.json удалили руками, резервная копия есть, отметки восстановления нет — core.txt открывается как в первый
+                // раз: так его и сбрасывают. state.broken.json от давней порчи (копия для разбора) этому не мешает
+                State.Section = "games"; SaveNow(); SaveNow();
+                System.IO.File.Delete(State.FilePath);
+                State.Section = null; State.Restored = false;
+                State.Load();
+                Check(!State.Restored && State.Section == null && System.IO.File.Exists(State.BakPath) && System.IO.File.Exists(State.BrokenPath) && !System.IO.File.Exists(State.RestoringPath),
+                    "state.json deleted by hand, even with an old state.broken.json beside it: core.txt starts afresh, the backup is not taken");
+                // …а state.json.tmp рядом, но не целый (оборвалась запись его самого) — из резерва
+                State.Section = null; State.Restored = false;
+                System.IO.File.WriteAllText(State.FilePath + ".tmp", "{");
+                State.Load();
+                Check(State.Restored && State.Section == "games", "no state.json, but a broken state.json.tmp beside it: the settings come from the backup");
+                System.IO.File.Delete(State.FilePath + ".tmp");
+                System.IO.File.Delete(State.BrokenPath);
+                State.Restored = false; State.Section = null;
+
+                // Оборвалась сама замена: прежний state.json уже стал .bak, а целый state.json.tmp (его сбросили на диск до
+                // замены) не встал на место — он и есть последняя запись: настройки из него, а не из резерва
+                {
+                    string tmp = State.FilePath + ".tmp";
+                    State.Section = "games"; SaveNow();
+                    State.Section = "keys"; SaveNow();
+                    System.IO.File.Copy(State.FilePath, tmp, true);
+                    System.IO.File.Delete(State.FilePath);
+                    System.IO.File.SetLastWriteTimeUtc(State.BakPath, DateTime.UtcNow.AddMinutes(-1));
+                    System.IO.File.SetLastWriteTimeUtc(tmp, DateTime.UtcNow);
+                    State.Section = null; State.Restored = false;
+                    State.Load();
+                    Check(State.Restored && State.Section == "keys" && lastLog().Contains("настройки взяты из state.json.tmp"),
+                        "the replacement was cut off: no state.json, a whole state.json.tmp newer than the backup — the settings come from it, got: " + lastLog());
+                    SaveNow();
+                    Check(System.IO.File.ReadAllText(State.FilePath).Contains("\"keys\"") && System.IO.File.ReadAllText(State.BakPath).Contains("\"games\"") && !System.IO.File.Exists(tmp),
+                        "…and the first save puts state.json in place, keeps the backup and leaves no .tmp");
+                    // Целый, но старше резерва — остался от запасного пути записи (удалить его не дали): последнее — в резерве
+                    State.Section = "games"; SaveNow();
+                    State.Section = "keys"; SaveNow();
+                    System.IO.File.WriteAllText(tmp, "{\"settings\":{\"section\":\"scenarios\"}}");
+                    System.IO.File.Delete(State.FilePath);
+                    System.IO.File.SetLastWriteTimeUtc(tmp, DateTime.UtcNow.AddHours(-1));
+                    System.IO.File.SetLastWriteTimeUtc(State.BakPath, DateTime.UtcNow);
+                    State.Section = null; State.Restored = false;
+                    State.Load();
+                    Check(State.Restored && State.Section == "games", "a whole state.json.tmp older than the backup is a leftover: the settings come from the backup");
+                    System.IO.File.Delete(tmp);
+                    // Следы, пережившие сеанс (state.json.tmp и state.restoring, которые не дали удалить), убирает первая же
+                    // удачная запись — и удалённый потом руками state.json сбрасывает core.txt, а не берёт настройки из следов
+                    State.Section = "games"; SaveNow();
+                    System.IO.File.WriteAllText(tmp, "{\"settings\":{\"section\":\"keys\"}}");
+                    System.IO.File.WriteAllText(State.RestoringPath, "");
+                    State.Load();
+                    SaveNow();
+                    Check(!System.IO.File.Exists(tmp) && !System.IO.File.Exists(State.RestoringPath), "leftover state.json.tmp and state.restoring are gone after the first good save");
+                    System.IO.File.Delete(State.FilePath);
+                    State.Section = null; State.Restored = false;
+                    State.Load();
+                    Check(!State.Restored && State.Section == null, "…so state.json deleted by hand after that starts core.txt afresh");
+                    State.Restored = false; State.Section = null;
+                }
+
+                int readPause = State.ReadPauseMs;
+                bool onboarded = State.Onboarded;
+                State.ReadPauseMs = 0;   // повторы чтения занятого файла — без пауз
+                try
+                {
+                    // Испорченный state.json отложить не дали (на месте state.broken.json — папка, её не заменить): он остаётся
+                    // на месте, и первое сохранение не кладёт его в резерв — целый резерв не затирается мусором
+                    State.Section = "games"; SaveNow(); SaveNow();
+                    byte[] goodBak = System.IO.File.ReadAllBytes(State.BakPath);
+                    System.IO.File.WriteAllText(State.FilePath, "{ \"cut");
+                    System.IO.Directory.CreateDirectory(State.BrokenPath);
+                    try
+                    {
+                        State.Section = null; State.Restored = false;
+                        State.Load();
+                        Check(State.Restored && State.Section == "games" && System.IO.File.ReadAllText(State.FilePath) == "{ \"cut", "a broken state.json that cannot be put aside stays in place, the settings come from the backup");
+                        Check(lastLog().Contains("отложить его не вышло, он остался на месте"), "…and the journal says it stayed in place, got: " + lastLog());
+                        State.Section = "keys"; SaveNow();
+                        Check(System.Linq.Enumerable.SequenceEqual(System.IO.File.ReadAllBytes(State.BakPath), goodBak) && System.IO.File.ReadAllText(State.FilePath).Contains("\"keys\""),
+                            "…and the first save does not put it into the backup: the good backup stays");
+                        State.Section = "games"; SaveNow();
+                        Check(System.IO.File.ReadAllText(State.BakPath).Contains("\"keys\""), "…after that the backup is kept as usual");
+                    }
+                    finally { System.IO.Directory.Delete(State.BrokenPath, true); }
+
+                    // Его держит другая программа без права на удаление: отложить не вышло, только копия; сохранение пишет
+                    // поверх (запасной путь) — и тоже без резерва
+                    goodBak = System.IO.File.ReadAllBytes(State.BakPath);
+                    System.IO.File.WriteAllText(State.FilePath, "{ \"cut");
+                    using (new System.IO.FileStream(State.FilePath, System.IO.FileMode.Open, System.IO.FileAccess.Read, System.IO.FileShare.ReadWrite))
+                    {
+                        State.Section = null; State.Restored = false;
+                        State.Load();
+                        Check(State.Restored && State.Section == "keys" && System.IO.File.ReadAllText(State.BrokenPath) == "{ \"cut" && System.IO.File.Exists(State.FilePath)
+                            && lastLog().Contains("его копия — в state.broken.json, сам он остался на месте"), "a held broken state.json is copied aside, stays in place, and the journal says so, got: " + lastLog());
+                        State.Section = "scenarios"; SaveNow();
+                    }
+                    Check(System.Linq.Enumerable.SequenceEqual(System.IO.File.ReadAllBytes(State.BakPath), goodBak) && System.IO.File.ReadAllText(State.FilePath).Contains("\"scenarios\""),
+                        "…the save writes it over in place and the good backup stays");
+                    System.IO.File.Delete(State.BrokenPath);
+
+                    // Файл держат без права чтения (антивирус, резервное копирование) — это не порча: он не откладывается и не
+                    // меняется, настройки — из резерва, а сохранение не кладёт непроверенный файл в резерв. Но и не теряет:
+                    // он, может быть, новее резерва — первая запись поверх него сначала кладёт его в state.unread.json
+                    State.Section = "games"; SaveNow(); State.Section = "keys"; SaveNow();
+                    goodBak = System.IO.File.ReadAllBytes(State.BakPath);
+                    byte[] unread = System.IO.File.ReadAllBytes(State.FilePath);
+                    bool unreadRestored;
+                    string unreadSection;
+                    Exception stillHeld = null;
+                    using (new System.IO.FileStream(State.FilePath, System.IO.FileMode.Open, System.IO.FileAccess.ReadWrite, System.IO.FileShare.None))
+                    {
+                        State.Section = null; State.Restored = false;
+                        State.Load();
+                        unreadRestored = State.Restored; unreadSection = State.Section;
+                        // Его всё ещё держат: копию не снять — и поверх без копии не пишем, сохранение не проходит
+                        State.SaveFailed = delegate(Exception e) { stillHeld = e; };
+                        try { State.Section = "scenarios"; SaveNow(); }
+                        finally { State.SaveFailed = null; }
+                    }
+                    Check(unreadRestored && unreadSection == "games" && !System.IO.File.Exists(State.BrokenPath) && System.Linq.Enumerable.SequenceEqual(System.IO.File.ReadAllBytes(State.FilePath), unread),
+                        "a state.json that cannot be read is not put aside or touched, the settings come from the backup");
+                    Check(stillHeld != null && !System.IO.File.Exists(State.UnreadPath), "…while it is still held, a save fails rather than write over a file nobody has read");
+                    State.Section = "scenarios"; SaveNow();
+                    Check(System.Linq.Enumerable.SequenceEqual(System.IO.File.ReadAllBytes(State.BakPath), goodBak) && System.IO.File.ReadAllText(State.FilePath).Contains("\"scenarios\""),
+                        "…and the next save does not put the unchecked file into the backup");
+                    Check(System.IO.File.Exists(State.UnreadPath) && System.Linq.Enumerable.SequenceEqual(System.IO.File.ReadAllBytes(State.UnreadPath), unread) && lastLog().Contains("state.unread.json"),
+                        "…but keeps it as state.unread.json, and the journal says so, got: " + lastLog());
+                    State.Section = "games"; SaveNow();
+                    Check(System.IO.File.ReadAllText(State.BakPath).Contains("\"scenarios\"") && System.IO.File.Exists(State.UnreadPath) && System.Linq.Enumerable.SequenceEqual(System.IO.File.ReadAllBytes(State.UnreadPath), unread),
+                        "…after that the backup is kept as usual, and state.unread.json is left alone");
+                    System.IO.File.Delete(State.UnreadPath);
+
+                    // Держали мгновение — читается со второй попытки, через паузу, и это не порча и не резерв
+                    State.ReadPauseMs = 50;
+                    var moment = new System.IO.FileStream(State.FilePath, System.IO.FileMode.Open, System.IO.FileAccess.ReadWrite, System.IO.FileShare.None);
+                    var letGo = new Thread(delegate() { Thread.Sleep(150); moment.Dispose(); });
+                    letGo.Start();
+                    State.Section = null; State.Restored = false;
+                    State.Load();
+                    letGo.Join();
+                    State.ReadPauseMs = 0;
+                    Check(!State.Restored && State.Section == "games" && !System.IO.File.Exists(State.BrokenPath), "a state.json held for a moment is read again after a pause, not taken for broken");
+
+                    // Не прочитался, а резервной копии нет: настройки по умолчанию, но окно — не первый запуск, и до перезапуска
+                    // ничего не пишется (файл не затирается), а окно узнаёт почему
+                    System.IO.File.Delete(State.BakPath);
+                    byte[] lone = System.IO.File.ReadAllBytes(State.FilePath);
+                    Exception heldSaid = null;
+                    State.SaveFailed = delegate(Exception e) { heldSaid = e; };
+                    try
+                    {
+                        using (new System.IO.FileStream(State.FilePath, System.IO.FileMode.Open, System.IO.FileAccess.ReadWrite, System.IO.FileShare.None))
+                        {
+                            State.Onboarded = false; State.Section = null; State.Restored = false;
+                            State.Load();
+                        }
+                        Check(State.Held && State.Onboarded && !State.Restored && State.Section == null && System.Linq.Enumerable.SequenceEqual(System.IO.File.ReadAllBytes(State.FilePath), lone),
+                            "a state.json that cannot be read and no backup: defaults, but not the first run, and the file is not touched");
+                        State.Section = "keys"; SaveNow();
+                        Check(System.Linq.Enumerable.SequenceEqual(System.IO.File.ReadAllBytes(State.FilePath), lone) && !System.IO.File.Exists(State.BakPath) && heldSaid != null && heldSaid.Message == State.HeldText,
+                            "…nothing is saved until a restart, and the window is told why");
+                    }
+                    finally { State.SaveFailed = null; }
+                    State.Load();   // «перезапуск»: файл снова читается — сохранять можно
+                    Check(!State.Held && State.Section == "games", "after a restart the file is read again and saving goes on");
+
+                    // state.json испорчен, а целый резерв держит другая программа: это не «резерва нет» — настройки по умолчанию
+                    // затёрли бы его со второй же записи, и следующий запуск снова стал бы первым. Ничего не трогаем и не пишем
+                    // до перезапуска, окно — не первый запуск; после перезапуска — из резерва
+                    State.Section = "games"; SaveNow(); State.Section = "keys"; SaveNow();
+                    goodBak = System.IO.File.ReadAllBytes(State.BakPath);
+                    System.IO.File.WriteAllText(State.FilePath, "{ \"cut");
+                    Exception bakHeld = null;
+                    State.SaveFailed = delegate(Exception e) { bakHeld = e; };
+                    try
+                    {
+                        using (new System.IO.FileStream(State.BakPath, System.IO.FileMode.Open, System.IO.FileAccess.ReadWrite, System.IO.FileShare.None))
+                        {
+                            State.Onboarded = false; State.Section = null; State.Restored = false;
+                            State.Load();
+                            Check(State.Held && State.Onboarded && !State.Restored && State.Section == null && ReadText(State.FilePath) == "{ \"cut"
+                                && !System.IO.File.Exists(State.BrokenPath) && lastLog().Contains("state.json.bak не дали прочитать"),
+                                "a broken state.json and a backup held by another program: defaults, but not the first run, nothing is touched, got: " + lastLog());
+                            State.Section = "scenarios"; SaveNow();
+                            Check(bakHeld != null && bakHeld.Message == State.HeldText && ReadText(State.FilePath) == "{ \"cut", "…nothing is saved until a restart");
+                        }
+                    }
+                    finally { State.SaveFailed = null; }
+                    Check(System.Linq.Enumerable.SequenceEqual(System.IO.File.ReadAllBytes(State.BakPath), goodBak), "…and the backup stays as it was");
+                    State.Section = null; State.Restored = false;
+                    State.Load();   // «перезапуск»: резерв уже не держат
+                    Check(!State.Held && State.Restored && State.Section == "games" && ReadText(State.BrokenPath) == "{ \"cut" && System.IO.File.Exists(State.RestoringPath),
+                        "…after a restart the settings come from the backup and the broken file is put aside");
+                    // Оборвался и этот запуск, до первой записи, а резерв снова держат: state.json нет, отметка есть — тоже ждём
+                    using (new System.IO.FileStream(State.BakPath, System.IO.FileMode.Open, System.IO.FileAccess.ReadWrite, System.IO.FileShare.None))
+                    {
+                        State.Onboarded = false; State.Section = null; State.Restored = false;
+                        State.Load();
+                        Check(State.Held && State.Onboarded && !State.Restored && State.Section == null && !System.IO.File.Exists(State.FilePath) && System.IO.File.Exists(State.RestoringPath),
+                            "no state.json, the restoring mark beside it and the backup held: nothing is touched, not the first run");
+                    }
+                    State.Section = null; State.Restored = false;
+                    State.Load();
+                    Check(!State.Held && State.Restored && State.Section == "games", "…and the next restart takes the backup");
+                    SaveNow();
+                    Check((ReadText(State.FilePath) ?? "").Contains("\"games\"") && !System.IO.File.Exists(State.RestoringPath), "…and the first save after that writes state.json again");
+                    System.IO.File.Delete(State.BrokenPath);
+                }
+                finally { State.ReadPauseMs = readPause; State.Onboarded = onboarded; }
+                State.Restored = false; State.Section = null;
+
+                // Сохранения из нескольких потоков сразу (так бывало при фоновых установках) не сталкиваются на state.json.tmp
+                Exception clash = null;
+                State.SaveFailed = delegate(Exception e) { clash = e; };
+                var savers = new System.Collections.Generic.List<Thread>();
+                for (int i = 0; i < 4; i++)
+                {
+                    var t = new Thread(delegate() { for (int k = 0; k < 10; k++) State.Save(); });
+                    savers.Add(t);
+                    t.Start();
+                }
+                foreach (var t in savers) t.Join();
+                State.Flush();
+                Check(clash == null && !System.IO.File.Exists(State.FilePath + ".tmp") && Json.Parse(System.IO.File.ReadAllText(State.FilePath)) != null, "saves from several threads at once do not collide");
+                // Сохранить не вышло — об этом узнаёт окно (SaveFailed), а не молчит. Вместо папки настроек — файл
+                string home = State.DirOverride, blocker = System.IO.Path.Combine(home, "blocker");
+                System.IO.File.WriteAllText(blocker, "a file where the folder should be");
+                Exception said = null;
+                State.SaveFailed = delegate(Exception e) { said = e; };
+                State.DirOverride = System.IO.Path.Combine(blocker, "core");
+                try { SaveNow(); }
+                finally { State.DirOverride = home; State.SaveFailed = null; }
+                Check(said != null, "a failed save is reported to the window, not swallowed");
+                // …и когда пишет фоновый писатель, а не Flush: снимок помнит свою папку, ошибка доходит сама (ждём до 5 с)
+                said = null;
+                int saver = Thread.CurrentThread.ManagedThreadId, saidOn = 0;
+                State.SaveFailed = delegate(Exception e) { saidOn = Thread.CurrentThread.ManagedThreadId; said = e; };
+                State.DirOverride = System.IO.Path.Combine(blocker, "core");
+                try
+                {
+                    State.Save();
+                    State.DirOverride = home;
+                    for (int k = 0; k < 500 && said == null; k++) Thread.Sleep(10);
+                }
+                finally { State.DirOverride = home; State.Flush(); State.SaveFailed = null; }
+                Check(said != null && saidOn != saver, "a save that fails in the background writer still reaches the window");
+            }
+
+            // Сохранение не ждёт диска: снимок берётся сразу, в потоке, который сохраняет, а пишет его фоновый писатель.
+            // Частые сохранения сливаются в одну запись последнего снимка, старый не пишется после нового, а Flush
+            // (выход из core.txt) дописывает последний сейчас. Писатель «занят» — проверка держит его замок, как медленный диск
+            {
+                State.Section = "games"; SaveNow();
+                string onDisk = System.IO.File.ReadAllText(State.FilePath);
+                int writes;
+                bool waited;
+                lock (State.WriteGate)
+                {
+                    writes = State.Written;
+                    State.Section = "keys"; State.Save();
+                    State.Section = "scenarios"; State.Save();
+                    State.Section = "apps"; State.Save();
+                    State.Section = "general";   // после сохранения — в снимок не попадает
+                    waited = System.IO.File.ReadAllText(State.FilePath) != onDisk;
+                }
+                Check(!waited, "a save does not wait for the disk: it returns before anything is written");
+                State.Flush();
+                string now = System.IO.File.ReadAllText(State.FilePath);
+                Check(now.Contains("\"apps\"") && !now.Contains("\"general\"") && State.Written == writes + 1,
+                    "…saves made meanwhile are merged into one write of the last snapshot, taken at the save itself");
+                int idle = State.Written;
+                State.Flush();
+                Check(State.Written == idle, "a flush with nothing pending writes nothing");
+                bool newest = true;
+                for (int k = 0; k < 20; k++)
+                {
+                    State.Section = "games"; State.Save();
+                    State.Section = "keys"; State.Save();
+                    State.Flush();
+                    newest &= System.IO.File.ReadAllText(State.FilePath).Contains("\"keys\"");
+                }
+                Check(newest, "an older snapshot is never written after a newer one");
+                // Ждущий снимок пишется в ту папку, где его сделали: проверка, сменившая папку, не пишет в чужую (и в настоящую)
+                string home = State.DirOverride, elsewhere = System.IO.Path.Combine(home, "elsewhere");
+                lock (State.WriteGate)
+                {
+                    State.DirOverride = elsewhere;
+                    State.Section = "replace"; State.Save();
+                    State.DirOverride = home;
+                }
+                State.Flush();
+                Check(System.IO.File.Exists(System.IO.Path.Combine(elsewhere, "state.json")) && System.IO.File.ReadAllText(System.IO.Path.Combine(elsewhere, "state.json")).Contains("\"replace\"")
+                    && !System.IO.File.ReadAllText(State.FilePath).Contains("\"replace\""), "a pending snapshot is written into the folder it was taken for");
+                try { System.IO.Directory.Delete(elsewhere, true); } catch { }
+                // Load сначала дописывает сохранённое — читает то, что сохранили, а не прежний файл
+                State.Section = "games"; State.Save();
+                State.Section = null;
+                State.Load();
+                Check(State.Section == "games", "a load writes what was saved before reading");
+                State.Section = null;
             }
 
             // Уведомления core.txt и core.family: куда уходит уведомление, и одно и то же состояние второй раз не шлётся
@@ -1794,12 +3060,13 @@ namespace DevTxt.Core
                 if (s.Latest == null) { Console.WriteLine("в релизах нет файла " + app.Asset); return 3; }
                 if (s.Installed && s.Version != null && s.Latest.Version <= s.Version) { Console.WriteLine("уже последняя версия " + s.Version); return 0; }
                 string file = Releases.Download(s.Latest, app.Id, null);
-                AppOps.Install(app, s, file);
+                AppOps.Remember(app, AppOps.Install(app, s, file));   // как окно: State меняет тот, кто звал, а не сама установка
                 AppOps.Refresh(app, s);
                 Console.WriteLine("стало: " + (s.Installed ? (s.Version == null ? "установлено" : s.Version.ToString()) + " — " + s.Path : "не установлено"));
                 return s.Installed ? 0 : 4;
             }
             catch (Exception e) { Console.WriteLine("не получилось: " + e.Message); return 1; }
+            finally { State.Flush(); }   // запомненный путь — на диск: фоновую запись процесс не ждёт
         }
 
         // То же, что «Удалить» на карточке без галочки «Стереть и настройки»
@@ -1816,13 +3083,14 @@ namespace DevTxt.Core
                 AppOps.Refresh(app, s);
                 if (!s.Installed) { Console.WriteLine("не установлено"); return 0; }
                 Console.WriteLine("было: " + s.Path);
-                AppOps.Uninstall(app, s, false);
+                if (AppOps.Uninstall(app, s, false)) AppOps.Forget(app);   // как окно: путь забывает тот, кто звал
                 AppOps.Refresh(app, s);
                 InstalledApps.Sync(app, s);   // удалили из «Параметров» Windows — запись там тоже убирается
                 Console.WriteLine("стало: " + (s.Installed ? "всё ещё установлено — " + s.Path : "не установлено"));
                 return s.Installed ? 4 : 0;
             }
             catch (Exception e) { Console.WriteLine("не получилось: " + e.Message); return 1; }
+            finally { State.Flush(); }   // забытый путь — на диск: фоновую запись процесс не ждёт
         }
 
         public static int Fetch(string url, string sha, string size)

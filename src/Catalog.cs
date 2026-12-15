@@ -105,7 +105,7 @@ namespace DevTxt.Core
                 string old = File.Exists(State.CatalogFile) ? File.ReadAllText(State.CatalogFile, Encoding.UTF8) : Embedded();
                 if (old == text) return false;
                 Directory.CreateDirectory(State.Dir);
-                File.WriteAllText(State.CatalogFile, text, Encoding.UTF8);
+                Files.WriteAtomic(State.CatalogFile, text, Encoding.UTF8, false);   // резерв не нужен: есть встроенный каталог
                 Apps = list;
                 return true;
             }
@@ -210,6 +210,56 @@ namespace DevTxt.Core
         public static string Dir { get { return DirOverride ?? HomeDir; } }
         public static string CatalogFile { get { return Path.Combine(Dir, "catalog.json"); } }
         internal static string FilePath { get { return Path.Combine(Dir, "state.json"); } }
+        // Прежняя версия state.json — её оставляет каждое сохранение (Files.WriteAtomic), и испорченный файл, который
+        // Load отложил в сторону: первое же сохранение его не затрёт, и из него ещё можно что-то достать руками. На Load
+        // state.broken.json не влияет — он только для разбора
+        internal static string BakPath { get { return FilePath + ".bak"; } }
+        internal static string BrokenPath { get { return Path.Combine(Dir, "state.broken.json"); } }
+        // Отметка «идёт восстановление»: Load откладывает испорченный state.json, а целого ещё не записали. Живёт до
+        // первой удачной записи — так обрыв в этом промежутке не делает core.txt только что установленным, а удалённый
+        // потом руками state.json по-прежнему его сбрасывает
+        internal static string RestoringPath { get { return Path.Combine(Dir, RestoringName); } }
+        // state.json, который при запуске не дали прочитать (настройки взяли из .bak): первая удачная запись сначала
+        // кладёт его сюда — он, может быть, новее резерва, и иначе пропал бы без следа. Одна копия: следующий такой
+        // случай её заменяет. На Load не влияет — она для разбора руками
+        internal static string UnreadPath { get { return Path.Combine(Dir, UnreadName); } }
+        const string RestoringName = "state.restoring", UnreadName = "state.unread.json";
+
+        // state.json не прочитался, и настройки взяты из state.json.bak: окно скажет об этом один раз и сбросит флаг
+        public static bool Restored;
+        // На диске state.json, который нельзя класть в резерв: испорченный (отложить его не дали) или так и не прочитанный
+        // (что в нём — неизвестно). Следующее сохранение пишет без .bak — иначе он затёр бы собой целый резерв;
+        // после удачной записи флаг снимается. Как и unread, — под writeGate: его читает фоновый писатель
+        static bool noBak;
+        // state.json при запуске не дали прочитать — перед записью поверх него он уходит в state.unread.json
+        static bool unread;
+        // Настройки взять неоткуда, а файл с ними, может быть, цел (state.json или резерв держит другая программа): до
+        // перезапуска ничего не пишем — иначе настройки по умолчанию затёрли бы его, и следующий запуск снова стал бы первым
+        static volatile bool held;
+        public static bool Held { get { return held; } }
+        internal const string HeldText = "файл настроек занят другой программой — перезапустите core.txt";
+        // Занятый state.json читается ещё раз через паузу: всего около двух секунд. Проверки ставят паузу 0
+        internal static int ReadTries = 10, ReadPauseMs = 200;
+        // Сохранить не вышло (диск полон, нет прав) — окно говорит об этом в нижней строке. Зовётся в потоке, где шла
+        // запись (обычно фоновый писатель), под writeGate — так Flush возвращается, когда о его записи уже сказали.
+        // Поэтому ждать поток окна здесь нельзя (только BeginInvoke): окно может как раз ждать в Flush
+        public static Action<Exception> SaveFailed;
+
+        // Запись — в фоне: Save собирает снимок (JSON) в своём потоке под snapGate, а на диск его пишет один фоновый
+        // писатель под writeGate — окно не ждёт сброса на диск (Flush(true) на медленном диске — сотни миллисекунд, а
+        // раздел меняют щелчком). Записи ждёт не больше одного снимка: пока пишется один, новые заменяют ждущий, и частые
+        // сохранения сливаются в одну запись последнего. Снимок забирают из pending только под writeGate, поэтому старый
+        // никогда не пишется после нового. Порядок замков — writeGate, потом snapGate, не наоборот
+        static readonly object snapGate = new object(), writeGate = new object();
+        sealed class Snapshot { public string Dir, Json; }   // папка — та, что была при сохранении: проверки меняют её
+        static Snapshot pending;
+        static System.Threading.Thread writer;
+        static readonly System.Threading.AutoResetEvent wake = new System.Threading.AutoResetEvent(false);
+        static string lastFailure;   // о какой ошибке сохранения уже написали в журнал: одна и та же — один раз
+        static int written;          // сколько раз state.json записан — для проверок
+        internal static int Written { get { return written; } }
+        // Для проверок: держат его, чтобы фоновый писатель ничего не записал, — как медленный диск
+        internal static object WriteGate { get { return writeGate; } }
 
         public static Dictionary<string, string> Paths = new Dictionary<string, string>();
         public static Dictionary<string, Release> Latest = new Dictionary<string, Release>();
@@ -255,12 +305,94 @@ namespace DevTxt.Core
             y = Math.Max(sy, Math.Min(y, sy + sh - h));
         }
 
+        // Испорченный state.json (запись оборвалась, пропало питание) не делает core.txt только что установленным:
+        // настройки берутся из state.json.bak, а сам файл откладывается в state.broken.json. Резерва нет или он тоже
+        // испорчен — настройки по умолчанию, как при первом запуске, но испорченный файл всё равно откладывается.
+        // Файл не дали прочитать (держит другая программа) — это не порча: он не трогается, настройки — из резерва.
+        // Резерв, нужный вместо файла, не дали прочитать — тоже не «резерва нет»: до перезапуска ничего не трогаем и не пишем.
+        // state.json нет, а рядом следы обрыва (отметка state.restoring или state.json.tmp) — из целого state.json.tmp,
+        // если он не старше резерва, иначе из резерва; удалённый руками state.json следов не оставляет, и core.txt
+        // открывается как в первый раз — так его и сбрасывают (state.broken.json от давней порчи этому не мешает)
         public static void Load()
         {
+            // Всё сохранённое до этого — сначала на диск, и пока файлы читаются, фоновый писатель ничего не пишет
+            lock (writeGate)
+            {
+                WritePending();
+                LoadNow();
+            }
+        }
+
+        static void LoadNow()
+        {
+            noBak = false; unread = false; held = false;
+            string file = FilePath, tmp = file + ".tmp";
+            Got got, gotBak;
+            var d = Read(file, out got);
+            if (got == Got.Broken)
+            {
+                // Резерв — до того, как трогать файл: его не дали прочитать — ничего не откладываем, при перезапуске эта
+                // же ветка повторится и возьмёт его. Настройки по умолчанию затёрли бы резерв со второй же записи
+                d = Read(BakPath, out gotBak);
+                if (gotBak == Got.Unread)
+                {
+                    Hold();
+                    Journal.Write("state.json не прочитался, а state.json.bak не дали прочитать (его держит другая программа) — "
+                        + "файлы не тронуты, настройки по умолчанию и до перезапуска не сохраняются");
+                }
+                else
+                {
+                    // Отметка — до того, как файл уйдёт в сторону: оборвись core.txt между ними, следующий запуск всё равно
+                    // возьмёт настройки из резерва. Не записалась — восстановление всё равно идёт, только без этой страховки
+                    try { Directory.CreateDirectory(Dir); File.WriteAllText(RestoringPath, ""); } catch { }
+                    string aside = PutAside(file);
+                    noBak = File.Exists(file);   // остался на месте — в резерв его не класть
+                    Restored = d != null;
+                    Journal.Write("state.json не прочитался, " + aside + " — "
+                        + (Restored ? "настройки взяты из state.json.bak" : "резервной копии нет или она испорчена, настройки по умолчанию"));
+                }
+            }
+            else if (got == Got.Unread)
+            {
+                d = Read(BakPath, out gotBak);
+                Restored = d != null;
+                // Из резерва — тогда файл, которого никто не видел, при сохранении не заменит собой проверенный резерв, а
+                // сам уйдёт в state.unread.json. Резерва нет (или и его не дали прочитать) — не пишем до перезапуска, а
+                // окно открывается как обычно, не первым запуском: файл есть, значит, core.txt здесь уже был
+                if (Restored) { noBak = true; unread = true; }
+                else Hold();
+                Journal.Write("state.json не дали прочитать (его держит другая программа), файл не тронут — "
+                    + (Restored ? "настройки взяты из state.json.bak"
+                        : (gotBak == Got.Unread ? "резервную копию тоже не дали прочитать" : gotBak == Got.Broken ? "резервная копия испорчена" : "резервной копии нет")
+                            + ", настройки по умолчанию и до перезапуска не сохраняются"));
+            }
+            else if (got == Got.None && (File.Exists(RestoringPath) || File.Exists(tmp)))
+            {
+                // Целый state.json.tmp не старше резерва — это последняя запись: её сбросили на диск до замены, а оборвалась
+                // сама замена (прежний state.json уже стал резервом). Старше резерва — остался от запасного пути записи
+                // (удалить его не дали), и последнее тогда в резерве
+                Got gotTmp;
+                var t = Read(tmp, out gotTmp);
+                if (t != null && (!File.Exists(BakPath) || File.GetLastWriteTimeUtc(tmp) >= File.GetLastWriteTimeUtc(BakPath)))
+                {
+                    d = t;
+                    Restored = true;
+                    Journal.Write("state.json нет, рядом целый state.json.tmp — оборвалась замена, настройки взяты из state.json.tmp");
+                }
+                else if (File.Exists(BakPath))
+                {
+                    d = Read(BakPath, out gotBak);
+                    Restored = d != null;
+                    if (gotBak == Got.Unread) Hold();
+                    Journal.Write("state.json нет, рядом следы оборванной записи — "
+                        + (Restored ? "настройки взяты из state.json.bak"
+                            : gotBak == Got.Unread ? "state.json.bak не дали прочитать (его держит другая программа), настройки по умолчанию и до перезапуска не сохраняются"
+                            : "резервная копия испорчена, настройки по умолчанию"));
+                }
+            }
+            if (d == null) return;
             try
             {
-                if (!File.Exists(FilePath)) return;
-                var d = Json.Parse(File.ReadAllText(FilePath, Encoding.UTF8));
                 var paths = Json.Obj(d, "paths");
                 if (paths != null) foreach (var p in paths) if (p.Value is string) Paths[p.Key] = (string)p.Value;
                 var latest = Json.Obj(d, "latest");
@@ -304,23 +436,166 @@ namespace DevTxt.Core
             catch { }
         }
 
+        // Чем кончилось чтение: разобран; файла нет; прочитан, но это не настройки (пустой, обрезанный, нули, не объект
+        // JSON); так и не дали прочитать — что в нём, неизвестно
+        enum Got { Ok, None, Broken, Unread }
+
+        // Разобранный файл или null. Ошибка чтения — не порча: файл держит другая программа (антивирус, резервное
+        // копирование) — пробуем ещё, пока не кончатся попытки
+        static Dictionary<string, object> Read(string file, out Got got)
+        {
+            for (int attempt = 1; ; attempt++)
+            {
+                if (!File.Exists(file)) { got = Got.None; return null; }
+                string text = null;
+                bool again = false;
+                try { text = File.ReadAllText(file, Encoding.UTF8); }
+                catch (IOException) { again = true; }
+                catch (UnauthorizedAccessException) { again = true; }
+                catch { }   // остальное ожиданием не лечится
+                if (text != null)
+                {
+                    Dictionary<string, object> d = null;
+                    try { d = Json.Parse(text); } catch { }
+                    got = d != null ? Got.Ok : Got.Broken;
+                    return d;
+                }
+                if (!again || attempt >= ReadTries) { got = Got.Unread; return null; }
+                System.Threading.Thread.Sleep(ReadPauseMs);
+            }
+        }
+
+        // Испорченный файл — в state.broken.json (прежний такой же заменяется). Перенести не дали — хотя бы копию.
+        // Возвращает, что вышло, — для журнала
+        static string PutAside(string file)
+        {
+            string broken = BrokenPath;
+            try
+            {
+                if (File.Exists(broken)) File.Delete(broken);
+                File.Move(file, broken);
+                return "он отложен в state.broken.json";
+            }
+            catch { }
+            try { File.Copy(file, broken, true); return "его копия — в state.broken.json, сам он остался на месте"; }
+            catch { return "отложить его не вышло, он остался на месте"; }
+        }
+
+        // Настройки взять неоткуда, а файл с ними, может быть, цел: ничего не пишем до перезапуска, а окно — не первый
+        // запуск: файл есть, значит, core.txt здесь уже был
+        static void Hold() { held = true; Onboarded = true; }
+
+        // Сохранить: снимок — сейчас, в этом потоке (State меняет он), запись — фоновым писателем. Выход из core.txt
+        // дописывает последний снимок сам (Flush)
         public static void Save()
         {
             if (Frozen) return;
-            try
+            Exception failed = null;
+            lock (snapGate)
             {
-                var latest = new Dictionary<string, object>();
-                foreach (var p in Latest) latest[p.Key] = p.Value.ToDict();
-                var set = new Dictionary<string, object> { { "accent", Accent }, { "reducedMotion", ReducedMotion }, { "tray", Tray }, { "autoCheck", AutoCheck }, { "onboarded", Onboarded }, { "gather", GatherPending },
-                    { "trayHint", TrayHint }, { "section", Section }, { "familyTray", FamilyTray }, { "focus", Focus }, { "focusUntil", Focus ? FocusUntil : 0L } };
-                var d = new Dictionary<string, object> { { "paths", Paths }, { "latest", latest }, { "checked", Checked.Ticks.ToString() }, { "settings", set },
-                    { "scenarios", new List<string>(Scenarios) }, { "pending", Pending } };
-                if (WinW > 0 && WinH > 0 && !double.IsNaN(WinX) && !double.IsNaN(WinY))
-                    d["window"] = new Dictionary<string, object> { { "x", Math.Round(WinX) }, { "y", Math.Round(WinY) }, { "w", Math.Round(WinW) }, { "h", Math.Round(WinH) }, { "max", WinMax } };
-                Directory.CreateDirectory(Dir);
-                File.WriteAllText(FilePath, Json.Write(d), Encoding.UTF8);
+                try
+                {
+                    if (held) throw new Exception(HeldText);
+                    pending = new Snapshot { Dir = Dir, Json = Snap() };
+                    if (writer == null)
+                    {
+                        // Фоновый — процесс его не ждёт: поэтому выход и зовёт Flush
+                        writer = new System.Threading.Thread(WriteLoop) { IsBackground = true, Name = "core.txt state.json" };
+                        writer.Start();
+                    }
+                }
+                catch (Exception e) { failed = e; }
             }
-            catch { }
+            if (failed != null) Failed(failed);
+            else wake.Set();
+        }
+
+        // Дописать последний снимок сейчас, в этом потоке, дождавшись записи, которую, может быть, как раз ведёт фоновый
+        // писатель. После возврата всё, что сохранили до вызова, на диске (или о сбое уже сказали). Зовут выход из
+        // core.txt (закрытие окна, «Выход», конец сеанса, конец процесса, команды без окна) и проверки
+        public static void Flush() { WritePending(); }
+
+        static void WriteLoop()
+        {
+            while (true)
+            {
+                wake.WaitOne();
+                // Поток записи не должен ронять core.txt: ошибки записи WritePending ловит сам, здесь — разве что из SaveFailed
+                try { WritePending(); }
+                catch (Exception e) { Journal.Write("ошибка при записи настроек: " + e); }
+            }
+        }
+
+        static void WritePending()
+        {
+            lock (writeGate)
+            {
+                Snapshot s;
+                lock (snapGate) { s = pending; pending = null; }
+                if (s == null) return;
+                Exception failed = null;
+                try { Write(s.Dir, s.Json); }
+                catch (Exception e) { failed = e; }
+                if (failed != null) { Failed(failed); return; }
+                lock (snapGate) lastFailure = null;
+                System.Threading.Interlocked.Increment(ref written);
+            }
+        }
+
+        // Сохранить не вышло: в журнал — одна и та же ошибка один раз, окну — каждый раз
+        static void Failed(Exception e)
+        {
+            bool first;
+            lock (snapGate) { first = lastFailure != e.Message; lastFailure = e.Message; }
+            if (first) Journal.Write("настройки не сохранились: " + e.Message);
+            var said = SaveFailed;
+            if (said != null) said(e);
+        }
+
+        // Снимок State — текст state.json
+        static string Snap()
+        {
+            var latest = new Dictionary<string, object>();
+            foreach (var p in Latest) latest[p.Key] = p.Value.ToDict();
+            var set = new Dictionary<string, object> { { "accent", Accent }, { "reducedMotion", ReducedMotion }, { "tray", Tray }, { "autoCheck", AutoCheck }, { "onboarded", Onboarded }, { "gather", GatherPending },
+                { "trayHint", TrayHint }, { "section", Section }, { "familyTray", FamilyTray }, { "focus", Focus }, { "focusUntil", Focus ? FocusUntil : 0L } };
+            var d = new Dictionary<string, object> { { "paths", Paths }, { "latest", latest }, { "checked", Checked.Ticks.ToString() }, { "settings", set },
+                { "scenarios", new List<string>(Scenarios) }, { "pending", Pending } };
+            if (WinW > 0 && WinH > 0 && !double.IsNaN(WinX) && !double.IsNaN(WinY))
+                d["window"] = new Dictionary<string, object> { { "x", Math.Round(WinX) }, { "y", Math.Round(WinY) }, { "w", Math.Round(WinW) }, { "h", Math.Round(WinH) }, { "max", WinMax } };
+            return Json.Write(d);
+        }
+
+        // Под writeGate
+        static void Write(string dir, string json)
+        {
+            string file = Path.Combine(dir, "state.json");
+            Directory.CreateDirectory(dir);
+            if (unread) KeepUnread(file, Path.Combine(dir, UnreadName));
+            // Через state.json.tmp и замену; прежняя версия остаётся в state.json.bak — из неё Load возьмёт настройки,
+            // если файл всё-таки испортится. На диске испорченный или непрочитанный файл (noBak) — без резерва.
+            // Кодировка — как раньше (UTF-8 с меткой BOM)
+            Files.WriteAtomic(file, json, Encoding.UTF8, !noBak);
+            noBak = false;
+            // Целый state.json на месте — следов обрыва больше нет: отметка восстановления и state.json.tmp, который
+            // запасной путь записи не смог удалить. Останься они — удалённый потом руками state.json не сбросил бы core.txt:
+            // Load принял бы их за обрыв. Не удалились — не беда: следующая запись попробует снова
+            string restoring = Path.Combine(dir, RestoringName);
+            if (File.Exists(restoring)) try { File.Delete(restoring); } catch { }
+            Releases.TryDelete(file + ".tmp");
+        }
+
+        // state.json, который при запуске не дали прочитать, — в state.unread.json, прежде чем запись встанет на его место.
+        // Не читается и теперь — сохранение не проходит (повторится со следующим), а файл остаётся как есть: без копии
+        // поверх него не пишем
+        static void KeepUnread(string file, string copy)
+        {
+            if (File.Exists(file))
+            {
+                Files.WriteAtomic(copy, File.ReadAllBytes(file), copy + ".tmp", null, false);
+                Journal.Write("state.json, который при запуске не дали прочитать, сохранён в " + UnreadName + ", на его место пишутся новые настройки");
+            }
+            unread = false;
         }
     }
 }

@@ -205,6 +205,132 @@ namespace DevTxt.Core
             catch { return false; }
         }
 
+        // Сборка скачалась, но не сошлась с релизом devbuild: другой размер или SHA-256. В dist при этом ничего не записано
+        public const string BadBuild = "сборка скачалась с ошибкой — ничего не изменилось";
+        // CI maska.txt перевыкладывает сборку (в релизе не хватает файла или суммы, или он менялся, пока качали) и так и
+        // не закончил за все попытки
+        public const string Updating = "сборка сейчас обновляется — попробуйте через минуту";
+        // Сколько раз спросить релиз и сколько ждать перед новой попыткой, если в нём не хватает файла или суммы: CI
+        // заливает файлы несколько секунд. Проверки ставят паузу 0
+        internal const int Rounds = 5;
+        internal static int RetryPauseMs = 4000;
+
+        // Релиз с плавающим тегом devbuild: его перевыкладывает CI maska.txt после каждого обновления Vencord
+        const string ReleaseApi = "https://api.github.com/repos/" + Repo + "/releases/tags/devbuild";
+
+        // Что должно скачаться — по ответу GitHub о релизе devbuild: адрес, размер и SHA-256 каждого из четырёх файлов.
+        // null — какого-то файла нет, у него нет суммы или адрес не из этого релиза: такую сборку не ставим
+        internal static Dictionary<string, Release> Expected(string json)
+        {
+            Dictionary<string, object> rel;
+            try { rel = json == null ? null : Json.ParseAny(json) as Dictionary<string, object>; }
+            catch { return null; }
+            if (rel == null) return null;
+            string prefix = "https://github.com/" + Repo + "/releases/download/devbuild/";
+            var want = new Dictionary<string, Release>();
+            foreach (object o in Json.List(rel, "assets"))
+            {
+                var asset = o as Dictionary<string, object>;
+                string name = Json.Str(asset, "name"), url = Json.Str(asset, "browser_download_url"), digest = Json.Str(asset, "digest") ?? "";
+                if (name == null || Array.IndexOf(Files, name) < 0 || url != prefix + name || !digest.StartsWith("sha256:")) continue;
+                object size;
+                long n;
+                try { n = asset.TryGetValue("size", out size) ? Convert.ToInt64(size) : 0; } catch { continue; }
+                string sha = digest.Substring(7).Trim().ToLowerInvariant();
+                if (n <= 0 || sha.Length == 0) continue;
+                want[name] = new Release { Name = name, Url = url, Size = n, Sha = sha };
+            }
+            foreach (string f in Files) if (!want.ContainsKey(f)) return null;
+            return want;
+        }
+
+        // Байты те, что указаны в релизе: тот же размер и тот же SHA-256
+        internal static bool Matches(byte[] b, Release r)
+        {
+            if (b == null || r == null || b.LongLength != r.Size || string.IsNullOrEmpty(r.Sha)) return false;
+            using (var sha = System.Security.Cryptography.SHA256.Create())
+                return BitConverter.ToString(sha.ComputeHash(b)).Replace("-", "").ToLowerInvariant() == r.Sha;
+        }
+
+        // В обоих ответах о релизе у каждого файла те же размер и сумма: пока качали, сборку не перевыкладывали
+        static bool Same(Dictionary<string, Release> a, Dictionary<string, Release> b)
+        {
+            foreach (string f in Files) if (a[f].Sha != b[f].Sha || a[f].Size != b[f].Size) return false;
+            return true;
+        }
+
+        // Скачать сборку целиком и сверить каждый файл с релизом devbuild. CI выкладывает файлы по одному (gh release
+        // upload --clobber: старый файл сначала удаляется, потом заливается новый), и если он перевыкладывал сборку, пока
+        // мы качали, части могли оказаться из разных версий, а сам список файлов — неполным или смешанным. Поэтому после
+        // скачивания релиз спрашивается ещё раз: суммы поменялись — всё заново; в релизе не хватает файла или суммы —
+        // CI ещё заливает: пауза и заново. Всего Rounds попыток. release — ответ GitHub о релизе, download — байты файла
+        // (у настоящей загрузки размер и SHA-256 уже сверены в Releases.Download; здесь — ещё раз, по тем байтам, что
+        // пойдут в dist). null — получилось, и в data все четыре файла; иначе — что пошло не так, и data пустой
+        internal static string Fetch(Func<string> release, Func<Release, byte[]> download, Dictionary<string, byte[]> data)
+        {
+            bool pause = false;
+            for (int round = 0; round < Rounds; round++)
+            {
+                data.Clear();
+                if (pause && RetryPauseMs > 0) System.Threading.Thread.Sleep(RetryPauseMs);
+                pause = false;
+                Dictionary<string, Release> want;
+                try { want = Expected(release()); }
+                catch (Exception ex) { return Unreachable(ex); }
+                if (want == null)
+                {
+                    Journal.Write("сборка Vencord: в релизе devbuild не хватает файла или суммы — CI перевыкладывает, жду и заново");
+                    pause = true;
+                    continue;
+                }
+                bool whole = true;
+                Exception failed = null;   // файл не скачался (связь, диск) — это не «сборка не сошлась»
+                foreach (string f in Files)
+                {
+                    byte[] b = null;
+                    try { b = download(want[f]); }
+                    catch (Exception ex)
+                    {
+                        Journal.Write("сборка Vencord: " + f + " не скачался — " + ex.Message);
+                        // У настоящей загрузки несовпавшая сумма — тоже исключение, но байты при этом пришли и не сошлись
+                        if (Errors.Short(ex) != Errors.Checksum) failed = ex;
+                    }
+                    if (!Matches(b, want[f])) { whole = false; break; }
+                    data[f] = b;
+                }
+                // Оборвалось или не сошлось — тоже спросить релиз: если его перевыкладывали, это и есть причина
+                Dictionary<string, Release> now;
+                try { now = Expected(release()); }
+                catch (Exception ex) { data.Clear(); return Unreachable(ex); }
+                if (now == null)
+                {
+                    Journal.Write("сборка Vencord: пока качали, из релиза devbuild пропал файл или сумма — CI перевыкладывает, жду и заново");
+                    pause = true;
+                    continue;
+                }
+                if (Same(want, now))
+                {
+                    if (whole) return null;
+                    data.Clear();
+                    return failed != null ? Unreachable(failed) : BadBuild;
+                }
+                Journal.Write("сборка Vencord: релиз devbuild поменялся, пока качали, — заново");
+            }
+            data.Clear();
+            return Updating;
+        }
+
+        // Так обрыв связи при скачивании файла называет Releases.Download: WebException он заменяет этим текстом
+        internal const string DownloadOffline = "Не удалось скачать: нет связи с GitHub";
+
+        // Не достучались до GitHub или файл не скачался. «GitHub» в начале причины (лимит запросов) остаётся с заглавной
+        static string Unreachable(Exception ex)
+        {
+            string why = Errors.Short(ex);
+            if (why == DownloadOffline) why = Errors.Offline;   // «не удалось скачать» уже сказано; причина — как без API
+            return "не удалось скачать сборку (" + (why.StartsWith("GitHub") ? why : Errors.Lower(why)) + ")";
+        }
+
         // null — получилось; иначе — что пошло не так (для карточки). Всё или ничего: не вышло на полпути — всё
         // возвращается как было, иначе следующая попытка приняла бы нашу же сборку за прежний Vencord
         public static string Install()
@@ -213,17 +339,25 @@ namespace DevTxt.Core
             List<string> res = DiscordResources();
             if (res.Count == 0) return "Discord не найден";
             if (DiscordRunning()) return NeedClose;
-            // 1. Сначала скачать сборку целиком — и только потом что-то менять
+            // 1. Сначала скачать сборку целиком и сверить с релизом — и только потом что-то менять. Скачанное ложится
+            //    во временную папку core.txt и читается в память; dist меняется ниже, только когда сошлись все четыре
             var data = new Dictionary<string, byte[]>();
             string testDir = Environment.GetEnvironmentVariable(TestBuild);
-            foreach (string f in Files)
-            {
-                byte[] b;
-                try { b = testDir != null ? File.ReadAllBytes(Path.Combine(testDir, f)) : Releases.GetBytes("https://github.com/" + Repo + "/releases/download/devbuild/" + f); }
-                catch (Exception ex) { return "не удалось скачать сборку (" + Errors.Lower(Errors.Short(ex)) + ")"; }
-                if (b == null || b.Length < 100) return "скачалась пустая сборка";
-                data[f] = b;
-            }
+            string got;
+            if (testDir != null)
+                // Проверки: ответ GitHub о релизе (release.json) и сами файлы — из папки, без сети; сверка та же
+                got = Fetch(delegate { return File.ReadAllText(Path.Combine(testDir, "release.json")); },
+                    delegate(Release r) { return File.ReadAllBytes(Path.Combine(testDir, r.Name)); }, data);
+            else
+                got = Fetch(delegate { return Releases.GetText(ReleaseApi); },
+                    delegate(Release r)
+                    {
+                        string file = Releases.Download(r, null, null);
+                        try { return File.ReadAllBytes(file); }
+                        finally { Releases.TryDelete(file); }
+                    }, data);
+            if (got != null) return got;
+            foreach (var kv in data) if (kv.Value.Length < 100) return "скачалась пустая сборка";
             // Что было до нас: файлы сборки в dist и папки — чтобы откатить, если что-то не выйдет
             var before = new Dictionary<string, byte[]>();
             var injected = new List<string>();
@@ -312,7 +446,9 @@ namespace DevTxt.Core
                 sb.Append(ours ? "vencord=kapsula\r\n" : "vencord=before\r\n");
                 foreach (string line in old.Split('\n')) if (line.StartsWith("injected=")) sb.Append(line.TrimEnd('\r')).Append("\r\n");
                 foreach (string r in injected) sb.Append("injected=").Append(r).Append("\r\n");
-                File.WriteAllText(Marker, sb.ToString());
+                // Через временный файл: обрезанная отметка потеряла бы injected=, и «Отключить» не вернул бы Discord.
+                // Папка — Vencord, поэтому временный файл с нашим именем и без .bak. (Files здесь — список файлов сборки)
+                DevTxt.Core.Files.WriteAtomic(Marker, new System.Text.UTF8Encoding(false).GetBytes(sb.ToString()), Marker + ".core-tmp", null, true);
                 return null;
             }
             catch (Exception ex) { undo(); return Errors.Lower(Errors.Short(ex)); }

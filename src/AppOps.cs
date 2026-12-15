@@ -203,6 +203,12 @@ namespace DevTxt.Core
         public static string Lower(string s) { return string.IsNullOrEmpty(s) ? s : char.ToLowerInvariant(s[0]) + s.Substring(1); }
     }
 
+    // Программа удалена, а папка с её настройками осталась (трогать небезопасно или занята): само удаление состоялось
+    class DataLeft : Exception
+    {
+        public DataLeft(string message) : base(message) { }
+    }
+
     static class AppOps
     {
         public static string Expand(string path)
@@ -424,9 +430,11 @@ namespace DevTxt.Core
         }
 
         // Убирает приложение с компьютера. withData — стереть и его настройки (только если каталог знает, где они).
-        public static void Uninstall(AppEntry app, AppStatus s, bool withData)
+        // Идёт в фоне и State не трогает: true — программы больше нет, её путь окно забывает само (Forget). Программа
+        // удалена, а настройки стереть не вышло — DataLeft: путь забыть всё равно нужно
+        public static bool Uninstall(AppEntry app, AppStatus s, bool withData)
         {
-            if (!s.Installed) return;
+            if (!s.Installed) return false;
             if (app.IsBundle)
             {
                 // Пока Steam открыт, Millennium при выходе запишет свои настройки поверх наших — не трогаем ничего
@@ -447,7 +455,7 @@ namespace DevTxt.Core
                     }
                 Stash.Clear(app.Id);
                 if (!restored) throw new Exception(Millennium.RestoreFailed);
-                return;
+                return false;   // путь набора — его отметка, State его не помнит
             }
             string path = s.Path;
             if (app.Kind == "installer")
@@ -476,16 +484,30 @@ namespace DevTxt.Core
                 RemoveAutostart(path);
                 Shortcuts.Remove(app.Name);
             }
-            State.Paths.Remove(app.Id);
-            State.Save();
             Stash.Clear(app.Id);   // запас для обновлений удалённому приложению ни к чему
             if (withData && app.Data != null)
             {
                 string data = Expand(app.Data);
-                if (!SafeDataDir(data)) throw new Exception("Программа удалена, но папку с настройками трогать небезопасно — она осталась на месте");
+                if (!SafeDataDir(data)) throw new DataLeft("Программа удалена, но папку с настройками трогать небезопасно — она осталась на месте");
                 try { if (Directory.Exists(data)) Directory.Delete(data, true); }
-                catch { throw new Exception("Программа удалена, но часть настроек занята и осталась на месте"); }
+                catch { throw new DataLeft("Программа удалена, но часть настроек занята и осталась на месте"); }
             }
+            return true;
+        }
+
+        // Что сделали установка, перенос и удаление, — в State. Только в потоке окна (или в командном режиме без окна):
+        // сами действия идут в фоне, а State не потокобезопасен
+        public static void Remember(AppEntry app, string path)
+        {
+            if (path == null) return;
+            State.Paths[app.Id] = path;
+            State.Save();
+        }
+
+        public static void Forget(AppEntry app)
+        {
+            State.Paths.Remove(app.Id);
+            State.Save();
         }
 
         // Стоит не в общем доме — можно перенести. Только для переносных: то, что ставил установщик, остаётся на его месте.
@@ -515,10 +537,11 @@ namespace DevTxt.Core
         }
 
         // Переносит программу в общий дом: закрывает её, перекладывает файл, поправляет автозапуск и ярлык, запускает снова.
-        // Если в доме уже лежит копия не старее — лишняя снаружи просто убирается.
-        public static void Gather(AppEntry app, AppStatus s)
+        // Если в доме уже лежит копия не старее — лишняя снаружи просто убирается. Идёт в фоне и State не трогает:
+        // возвращает новый путь, его запоминает окно (Remember); null — переносить было нечего
+        public static string Gather(AppEntry app, AppStatus s)
         {
-            if (!Outside(app, s)) return;
+            if (!Outside(app, s)) return null;
             string from = s.Path, to = DefaultPath(app);
             bool wasRunning = CloseRunning(app, from);
             Directory.CreateDirectory(System.IO.Path.GetDirectoryName(to));
@@ -544,9 +567,8 @@ namespace DevTxt.Core
             try { string dir = System.IO.Path.GetDirectoryName(from); if (Directory.GetFileSystemEntries(dir).Length == 0) Directory.Delete(dir); } catch { }   // пустую прежнюю папку — тоже
             MoveAutostart(from, to);
             Shortcuts.Add(app.Name, to);
-            State.Paths[app.Id] = to;
-            State.Save();
             if (wasRunning) { try { Launch(to); } catch { } }
+            return to;
         }
 
         // Среди одноимённых процессов берём тот, чей путь годится; пробная сборка из временной папки не в счёт
@@ -800,9 +822,11 @@ namespace DevTxt.Core
             catch (Exception e) { throw new Exception(Millennium.EnableFailed, e); }
         }
 
-        public static void Install(AppEntry app, AppStatus s, string file)
+        // Идёт в фоне и State не трогает: возвращает путь переносного приложения, его запоминает окно (Remember).
+        // Установщик и набор — null: их путь находит проверка
+        public static string Install(AppEntry app, AppStatus s, string file)
         {
-            if (app.IsBundle) { InstallBundle(app, s, file); return; }
+            if (app.IsBundle) { InstallBundle(app, s, file); return null; }
             if (app.Kind == "installer")
             {
                 // Установщик сам закрывает приложение и кладёт файлы на место; «тихий» ключ — без окон
@@ -816,7 +840,7 @@ namespace DevTxt.Core
                 // Установщик закрыл приложение и не открыл снова — возвращаем как было
                 string installed = s.Path != null && File.Exists(s.Path) ? s.Path : Expand(app.Installed);
                 if (wasOpen && installed != null && File.Exists(installed)) { try { Launch(installed); } catch { } }
-                return;
+                return null;
             }
 
             string target = s.Path ?? DefaultPath(app);
@@ -851,10 +875,9 @@ namespace DevTxt.Core
                 catch (Exception e) { last = e; Thread.Sleep(250); }
             }
             if (last != null) throw new Exception("Не удалось заменить файл программы: " + (last is UnauthorizedAccessException ? "нет прав на запись в её папку" : "он занят"));
-            State.Paths[app.Id] = target;
-            State.Save();
             Shortcuts.Add(app.Name, target);
             if (wasRunning) { try { Launch(target); } catch { } }
+            return target;
         }
     }
 

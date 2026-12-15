@@ -225,15 +225,24 @@ namespace DevTxt.Core
             if (row != null) onFacts.Add(delegate { var cur = now(); if (cur != null) row.SetHint(Json.Str(cur, "hint")); });
         }
 
-        // Чем сейчас показана замена: "install" — приложения нет, "open" — не запущено, "item" — его настройка; null — такого приложения нет
+        // Чем сейчас показана замена: "install" — приложения нет, "soon" — его нет и ставить пока нечего, "open" — не
+        // запущено, "item" — его настройка; null — такого приложения нет
         string ReplaceKind(string appId, string key, out Card card, out Dictionary<string, object> found)
         {
             found = null;
             card = w.Cards.Find(delegate(Card c) { return c.App.Id == appId; });
             if (card == null) return null;
-            if (!card.S.Installed) return "install";
-            found = FindItem(appId, key);
-            return found == null ? "open" : "item";
+            if (card.S.Installed) found = FindItem(appId, key);
+            return ReplaceKindOf(card.App, card.S, found != null);
+        }
+
+        // То же по приложению и его состоянию — отдельно от поиска карточки, чтобы решение проверял --selftest.
+        // Закрытое на доработку (soon) и не установленное — без кнопки, как на карточке: «Установить» поставила бы ту
+        // версию, которую владелец убрал (у dock.txt релизы есть). Уже стоит — всё как у остальных
+        internal static string ReplaceKindOf(AppEntry app, AppStatus s, bool hasItem)
+        {
+            if (!s.Installed) return app.Soon ? "soon" : "install";
+            return hasItem ? "item" : "open";
         }
 
         // Кнопка, которая открывает приложение: пока оно запускается, она это и говорит
@@ -248,7 +257,8 @@ namespace DevTxt.Core
             onFacts.Add(paint);
         }
 
-        // Одна замена: настройка самого приложения под понятным названием; приложения нет — «Установить», не запущено — «Открыть»
+        // Одна замена: настройка самого приложения под понятным названием; приложения нет — «Установить» (а если оно
+        // в разработке — без кнопки), не запущено — «Открыть»
         void Replacement(string what, string appId, string key)
         {
             Card card;
@@ -267,6 +277,11 @@ namespace DevTxt.Core
                 paint();
                 onFacts.Add(paint);
                 Row(what, "Заменяет " + name + ". Пока его нет, работает то, что в Windows", b.Root);
+            }
+            else if (kind == "soon")
+            {
+                // Кнопки нет. Без «он» и «она»: строки этой таблицы бывают и про smena.txt
+                Row(what, "Это будет делать " + name + ". Пока приложение в разработке, работает то, что в Windows", null);
             }
             else if (kind == "open")
             {
@@ -317,6 +332,7 @@ namespace DevTxt.Core
                 parts.Add(whStage ?? "");
                 parts.Add(whConfirm ?? "");
                 parts.Add(whNote ?? "");
+                parts.Add(Windhawk.ShellStopped ? "stopped" : "");
                 return string.Join("\u0002", parts.ToArray());
             }
             if (Section == "replace")
@@ -636,6 +652,10 @@ namespace DevTxt.Core
         string whNote;                          // чем кончилось последнее действие
         bool whOk;
 
+        // Что сейчас делает действие с модами («Останавливаю Проводник…»); null — действия нет. Пока оно идёт, core.txt
+        // не закрывается: фоновый поток с Проводником умер бы вместе с процессом (MainWindow.Waiting)
+        internal string WindhawkStage { get { return whBusy == null ? null : whStage ?? ""; } }
+
         // Чтение реестра и процессов — в фоне, не в потоке окна; в демо — выдуманное состояние сразу
         async void ReadWindhawk()
         {
@@ -657,29 +677,94 @@ namespace DevTxt.Core
             if (Section == "windows" && Root.Visibility == Visibility.Visible) Render();
         }
 
-        // Установить или вернуть: Проводник останавливается, отдельный запуск core.txt с правами администратора
-        // делает своё (один запрос Windows на действие), и Проводник запускается снова
+        // Установить или вернуть: отдельный запуск core.txt с правами администратора (один запрос Windows на действие),
+        // после согласия Проводник останавливается, помощник делает своё, и Проводник запускается снова. Перерисовывается
+        // всё окно, а не только раздел: кнопка «Обновить core.txt» внизу ждёт, пока действие идёт
         async void WindhawkAct(string action)
         {
             if (whBusy != null) return;
             whConfirm = null;
             if (w.DemoMode) { whNote = "Это демо: ничего не меняется"; whOk = false; Render(); return; }
-            whBusy = action;
-            whStage = action == "install" ? "Скачиваю моды…" : "Останавливаю Проводник…";
-            whNote = null;
-            Render();
-            var ui = Root.Dispatcher;
-            Action<string> stage = delegate(string s)
+            int code = Windhawk.Failed;
+            bool ran = false;   // Run начался: иначе упала отрисовка окна, и до модов дело не дошло
+            // «Идёт действие» — только внутри try, вместе с первой отрисовкой: что бы ни упало (Run ничего не бросает, но
+            // окно может), finally опустит флаг — иначе core.txt навсегда ждал бы конца действия, которого нет
+            try
             {
-                ui.BeginInvoke(new Action(delegate { if (whBusy != null) { whStage = s; Render(); } }));
-            };
-            int code = await Task.Run(delegate { return Windhawk.Run(action, stage); });
-            whBusy = null;
-            whStage = null;
-            whNote = Windhawk.Said(code, action, out whOk);
+                whBusy = action;
+                whStage = action == "install" ? "Скачиваю моды…" : "Жду разрешения Windows…";
+                whNote = null;
+                w.RenderAll();
+                var ui = Root.Dispatcher;
+                Action<string> stage = delegate(string s)
+                {
+                    ui.BeginInvoke(new Action(delegate { if (whBusy != null) { whStage = s; w.RenderAll(); } }));
+                };
+                code = await Task.Run(delegate { ran = true; return Windhawk.Run(action, stage); });
+            }
+            catch (Exception e) { Journal.Write("моды Windhawk: " + e); code = Windhawk.Failed; }
+            finally
+            {
+                whBusy = null;
+                whStage = null;
+            }
+            if (ran) whNote = Windhawk.Said(code, action, out whOk);
+            else { whNote = "Что-то пошло не так — подробности в core.log"; whOk = false; }
             whReadAt = DateTime.MinValue;   // что получилось — видно только по реестру: перечитываем
             ReadWindhawk();
-            Render();
+            w.RenderAll();
+            ShowIfShellDown();
+        }
+
+        internal const string ShellAgainFailed = "Проводник снова не запустился — подробности в core.log";
+
+        // «Запустить Проводник»: действие с модами кончилось, а оболочка так и не поднялась (флаг и отметка остались).
+        // Тот же запуск, что и после действия, — в фоне; пока он идёт, core.txt ждёт его, как действие с модами. Просит
+        // сам человек (force): наш explorer.exe, зависший без оболочки, заменяется новым
+        async void ShellAct()
+        {
+            if (whBusy != null || w.DemoMode) return;
+            bool up = false;
+            try
+            {
+                whBusy = "shell";
+                whStage = "Запускаю Проводник…";
+                whNote = null;
+                w.RenderAll();
+                up = await Task.Run(delegate { return Windhawk.StartAgain(true); });
+            }
+            catch (Exception e) { Journal.Write("Проводник: " + e); }
+            finally
+            {
+                whBusy = null;
+                whStage = null;
+            }
+            whOk = up;
+            whNote = up ? "Проводник запущен" : ShellAgainFailed;
+            w.RenderAll();
+            ShowIfShellDown();
+        }
+
+        // Действие кончилось без Проводника: вместе с ним пропал и трей, а окно могли спрятать в него ещё до остановки
+        // Проводника. Показываем окно на разделе с кнопкой «Запустить Проводник» — без него вернуть Проводник некому.
+        // Так же — когда не удался возврат Проводника после прошлого запуска (MainWindow.WatchShell)
+        internal void ShowIfShellDown()
+        {
+            if (!Windhawk.ShellStillDown()) return;
+            w.ShowWindow();
+            w.Go("windows");
+        }
+
+        // Проводник вернулся без нас (ShellCameBack): итог «не запустился» устарел — кнопки, к которой он отсылает, уже нет
+        internal void ShellReturned()
+        {
+            if (ShellNoteStale(whNote)) whNote = null;
+        }
+
+        internal static bool ShellNoteStale(string note)
+        {
+            bool ok;
+            return note != null && (note == Windhawk.Said(Windhawk.ShellDown, "install", out ok) || note == ShellAgainFailed);
         }
 
         static void OpenSite()
@@ -689,6 +774,15 @@ namespace DevTxt.Core
 
         void WindowsSection()
         {
+            // Действие кончилось, а Проводник не поднялся: вернуть его — первое дело, кнопка первой строкой. Остальные
+            // действия не выключаются: если Проводник не поднимают только что записанные моды, выход — «Вернуть как было»
+            bool down = Windhawk.ShellStopped && whBusy == null;
+            if (down)
+            {
+                var start = new Btn();
+                start.Set("Запустить Проводник", Ui.Accent, true, ShellAct);
+                Row("Проводник не запущен", "core.txt остановил его ради модов, а запустить снова не получилось", start.Root);
+            }
             if (wh == null) { Row("Проверяю Windhawk…", null, null); return; }
             if (!wh.Found)
             {
@@ -738,7 +832,7 @@ namespace DevTxt.Core
             if (whBusy != null)
             {
                 label = whStage ?? "Подождите…";
-                hint = "Проводник вернётся сам, когда всё закончится";
+                hint = whBusy == "shell" ? null : "Проводник вернётся сам, когда всё закончится";
             }
             else if (whConfirm != null)
             {

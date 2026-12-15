@@ -2401,6 +2401,26 @@ namespace DevTxt.Core
                 Check(SettingsPage.ReplaceKindOf(soonApp, new AppStatus(), false) == "soon" && SettingsPage.ReplaceKindOf(soonApp, new AppStatus(), true) == "soon", "replacements: an app in development that is not installed offers no install button");
                 Check(SettingsPage.ReplaceKindOf(soonApp, new AppStatus { Path = "x" }, false) == "open" && SettingsPage.ReplaceKindOf(soonApp, new AppStatus { Path = "x" }, true) == "item", "replacements: an app in development that is installed works as usual");
                 Check(SettingsPage.ReplaceKindOf(plainApp, new AppStatus(), false) == "install" && SettingsPage.ReplaceKindOf(plainApp, new AppStatus { Path = "x" }, false) == "open" && SettingsPage.ReplaceKindOf(plainApp, new AppStatus { Path = "x" }, true) == "item", "replacements: a released app — install, open or its setting");
+                // dock.txt 0.8 ничего не заменяет: его строка — вид родной панели задач (настройка taskbar) со своими словами,
+                // а прежних настроек bar и winKey у него больше нет
+                string[] taskbarRow = null, smenaRow = null;
+                bool stale = false;
+                foreach (string[] row in SettingsPage.Replaced)
+                {
+                    if ((row[1] == "dock" && (row[2] == "bar" || row[2] == "winKey")) || row[0].Contains("Пуск")) stale = true;
+                    if (row[1] == "dock" && row[2] == "taskbar") taskbarRow = row;
+                    if (row[1] == "smena") smenaRow = row;
+                }
+                Check(!stale, "replacements: no row points to the old dock settings bar and winKey, and there is no Start button row");
+                Check(taskbarRow != null && taskbarRow[0] == "Панель задач"
+                    && SettingsPage.ReplaceHint(taskbarRow, "install", "dock.txt") == "Компактной или обычной её переключает dock.txt"
+                    && SettingsPage.ReplaceHint(taskbarRow, "open", "dock.txt") == "dock.txt не запущен — откройте его, чтобы сменить вид панели задач. Выбранный вид остаётся и без него"
+                    && SettingsPage.ReplaceHint(taskbarRow, "soon", "dock.txt") == "Это будет делать dock.txt. Пока приложение в разработке, работает то, что в Windows",
+                    "replacements: the taskbar row points to dock «taskbar» and has its own install and open texts; «soon» stays generic");
+                Check(smenaRow != null && smenaRow[0] == "Переключение окон Alt+Tab" && smenaRow[2] == "replace"
+                    && SettingsPage.ReplaceHint(smenaRow, "install", "smena.txt") == "Заменяет smena.txt. Пока его нет, работает то, что в Windows"
+                    && SettingsPage.ReplaceHint(smenaRow, "open", "smena.txt") == "smena.txt не запущен — пока он закрыт, работает то, что в Windows"
+                    && SettingsPage.ReplaceHint(smenaRow, "item", "smena.txt") == null, "replacements: the Alt+Tab row keeps the generic texts");
                 // Первый запуск: выбранное, которое каталог потом закрыл на доработку, не ставится и строкой «ждёт очереди»
                 // на третьем шаге не висит — его нет в списке, а если всё же дошло до установки, строка говорит почему
                 Check(MainWindow.HeldBack(soonApp, new AppStatus()) == "В разработке — пока не ставится" && MainWindow.HeldBack(soonApp, new AppStatus { Path = "x" }) == null

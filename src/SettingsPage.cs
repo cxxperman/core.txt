@@ -257,10 +257,22 @@ namespace DevTxt.Core
             onFacts.Add(paint);
         }
 
-        // Одна замена: настройка самого приложения под понятным названием; приложения нет — «Установить» (а если оно
-        // в разработке — без кнопки), не запущено — «Открыть»
-        void Replacement(string what, string appId, string key)
+        // Подсказка строки замены r (из Replaced), пока приложения нет (install), оно в разработке (soon) или не запущено
+        // (open): своя у строки, если она есть, иначе общая. name — «smena.txt». Отдельно от рисования — для --selftest
+        internal static string ReplaceHint(string[] r, string kind, string name)
         {
+            if (kind == "install") return r.Length > 3 && r[3] != null ? r[3] : "Заменяет " + name + ". Пока его нет, работает то, что в Windows";
+            // Без «он» и «она»: строки этой таблицы бывают и про smena.txt
+            if (kind == "soon") return "Это будет делать " + name + ". Пока приложение в разработке, работает то, что в Windows";
+            if (kind == "open") return r.Length > 4 && r[4] != null ? r[4] : name + " не запущен — пока он закрыт, работает то, что в Windows";
+            return null;
+        }
+
+        // Одна замена r (из Replaced): настройка самого приложения под понятным названием; приложения нет — «Установить»
+        // (а если оно в разработке — без кнопки), не запущено — «Открыть»
+        void Replacement(string[] r)
+        {
+            string what = r[0], appId = r[1], key = r[2];
             Card card;
             Dictionary<string, object> found;
             string kind = ReplaceKind(appId, key, out card, out found);
@@ -276,18 +288,14 @@ namespace DevTxt.Core
                 };
                 paint();
                 onFacts.Add(paint);
-                Row(what, "Заменяет " + name + ". Пока его нет, работает то, что в Windows", b.Root);
+                Row(what, ReplaceHint(r, kind, name), b.Root);
             }
-            else if (kind == "soon")
-            {
-                // Кнопки нет. Без «он» и «она»: строки этой таблицы бывают и про smena.txt
-                Row(what, "Это будет делать " + name + ". Пока приложение в разработке, работает то, что в Windows", null);
-            }
+            else if (kind == "soon") Row(what, ReplaceHint(r, kind, name), null);   // кнопки нет
             else if (kind == "open")
             {
                 var b = new Btn();
                 OpenButton(b, card, "Открыть " + name, null);
-                Row(what, name + " не запущен — пока он закрыт, работает то, что в Windows", b.Root);
+                Row(what, ReplaceHint(r, kind, name), b.Root);
             }
             else Item(card.App, found, what + " — " + name);
         }
@@ -424,11 +432,16 @@ namespace DevTxt.Core
             return null;
         }
 
-        // Что из Windows заменяют приложения: название, приложение, его настройка
-        static readonly string[][] Replaced =
+        // Что из Windows меняют приложения: название, приложение, его настройка и, если общие слова не подходят, свои
+        // подсказки — пока приложения нет (install) и пока оно не запущено (open); без них — общие (ReplaceHint).
+        // dock.txt ничего не заменяет: он переключает родную панель задач Windows между компактной и обычной (taskbar).
+        // Выбранный вид хранит сама Windows (TabletPostureTaskbar): он остаётся, когда dock.txt закрыт или удалён, —
+        // поэтому слова не обещают, что без дока панель «как в Windows»
+        internal static readonly string[][] Replaced =
         {
-            new string[] { "Панель задач", "dock", "bar" },
-            new string[] { "Кнопка «Пуск»", "dock", "winKey" },
+            new string[] { "Панель задач", "dock", "taskbar",
+                "Компактной или обычной её переключает dock.txt",
+                "dock.txt не запущен — откройте его, чтобы сменить вид панели задач. Выбранный вид остаётся и без него" },
             new string[] { "Переключение окон Alt+Tab", "smena", "replace" },
         };
 
@@ -465,7 +478,7 @@ namespace DevTxt.Core
             onFacts.Clear();
             onValues.Clear();
             anchors.Clear();
-            if (Section == "replace") foreach (string[] r in Replaced) Replacement(r[0], r[1], r[2]);
+            if (Section == "replace") foreach (string[] r in Replaced) Replacement(r);
             else if (Section == "general") General();
             else if (Section == "games") GamesSection();
             else if (Section == "keys") KeysSection();

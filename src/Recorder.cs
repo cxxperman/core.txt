@@ -401,7 +401,7 @@ namespace DevTxt.Core
         {
             sc.Ms = 6000;
             sc.Pointer.Visible = false;   // нажимать нечего: установка идёт сама
-            // Третье — metla.txt, как в демо установщика: dock.txt закрыт на доработку, и установщик его не ставит
+            // Третье — metla.txt, как в демо установщика (так было, пока dock.txt был на доработке, до 0.8)
             Card kapsula = Find("kapsula"), aura = Find("aura"), metla = Find("metla");
             foreach (Card c in new[] { kapsula, aura, metla }) { c.S.Path = null; c.S.Version = null; c.S.Running = false; c.S.Latest = null; }
             welcome.ShowProgress(new List<string> { "kapsula", "aura", "metla" }, true, false);
